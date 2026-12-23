@@ -101,14 +101,14 @@ scan: 2110.0 - 2200.0 MHz
 scan: cell at 2140.0 MHz PCI 37
 scan: cell at 2145.0 MHz PCI 211
 scan: 2620.0 - 2690.0 MHz
-scan: cell at 2655.0 MHz PCI 402
+scan: cell at 2650.0 MHz PCI 402
 scan: 3005 points (0 not tunable), 4 cells, 455 s
 
    MHz   band  PCI  type  width   ports  signal (dB, relative)  SNR (dB)  details
   1862.5    3  214  FDD   20 MHz      4                  -41.3      14.2  details: 10 MHz cells only for now
   2140.0    1   37  FDD   10 MHz      2                  -47.8       9.6  PLMN 001/01 999/99 TAC 4321 cell 26113
   2145.0    1  211  FDD   10 MHz      2                  -55.2       4.1  no SIB1 (weak?)
-  2655.0    7  402  FDD   20 MHz      2                  -50.9       7.7  details: 10 MHz cells only for now
+  2650.0    7  402  FDD   20 MHz      2                  -50.9       7.7  details: 10 MHz cells only for now
 
 JSON {"mhz":2140.0,"band":1,"pci":37,"duplex":"FDD","cp":"normal","signal_db":-47.8,"snr_db":9.6,"prb":50,"ports":2,"offset_hz":-35,"xtal_ppb":9636,"plmn":["001-01","999-99"],"tac":4321,"cell_id":26113,"barred":false}
 crystal: 9617 ppb (cell at 1862.5 MHz, PCI 214), stored
@@ -144,13 +144,15 @@ More in [How it works](docs/how-it-works.md).
 **Proven on the board:** 24 of 24 runs in the latest test signed in with the SoftSIM, got an IP address from the
 operator and exchanged DNS, UDP and TCP traffic through its network (the data shows up on the SIM's account).
 The radio side is always a lab cell connected to the operator's core network, never a public tower.
+These runs used the first public version. The 10 MHz code changed a lot since then and has run again only on our own
+test cell, over a cable; a new run on a normal cell is still to be done.
 
 | Connecting (SoftSIM) | Just the board |
 |---|---|
 | ✅ Signs in to an LTE network with a SoftSIM (real SIM authentication) | ✅ Cell scanner: band, cell id, width, operator, area code |
 | ✅ Secured like a phone (NAS + AS security) | ✅ Crystal calibrates itself on a cell |
 | ✅ Real IP address and DNS server from the operator | ✅ Signal meter to place an antenna |
-| ✅ `getaddrinfo()`, UDP and TCP sockets | |
+| ✅ `getaddrinfo()`, UDP and TCP sockets | 🧪 5G NR cells too (`nr`): frequency, cell id, signal, MIB (new, little tested) |
 | ✅ Standard `esp_netif`: your lwIP code works unchanged | |
 | ✅ Reconnects by itself when a link ends | |
 | 🧪 20 MHz cells: connects on most tries | |
@@ -174,27 +176,24 @@ You need:
 
 - the **ESP32-S3** (run the scanner once on it: it calibrates the crystal)
 - a **SoftSIM** profile, for example from [Monogoto](https://monogoto.io) (tested) or [Onomondo](https://onomondo.com)
-- an **LTE cell on band 1**, 10 MHz wide, in a lab (the experimental 20 MHz path wants a band 7 cell)
+- an **LTE cell on band 1**, 10 MHz wide, in a lab (the experimental 20 MHz path finds its cell by itself: tested on band 7)
 - **ESP-IDF 6.1.1**
 
 **Set up your lab in 3 steps.** Everything about your lab goes in one folder, `private/`, at the top of the
 repo. It ships with example values (zeros for the SIM): replace them with yours, and never commit or publish
 your real ones: they hold your SIM's keys.
 
-1. **Find your cell.** Run the scanner on the board and type `scan 1`. Note your cell's MHz and PCI.
+1. **Find your cell.** Run the scanner on the board and type `scan 1`. Note your cell's MHz.
    (The scanner also stores the board's crystal value.)
 2. **Describe your cell** in a file `private/lab_cell/sdkconfig.cell`, with the scan's values:
 
    ```
-   CONFIG_LTE_CELL_DIR="private/lab_cell"
    CONFIG_LTE_CELL_DL_MHZ=2140
    CONFIG_LTE_CELL_UL_MHZ=1950
-   CONFIG_LTE_CELL_PCI=37
    ```
 
-   `DL_MHZ` is the scan's MHz (whole MHz), `UL_MHZ` is that minus 190 (band 1), `PCI` is the scan's PCI.
-   Then make the table for that PCI, once, on a PC ([how](docs/getting-started.md#your-cell)):
-   `./cell_tables regs 37 50 > private/lab_cell/pdcch_regs.h`
+   `DL_MHZ` is the scan's MHz (whole MHz), `UL_MHZ` is that minus 190 (band 1). The board finds the cell number (PCI)
+   and everything else itself ([more settings](docs/getting-started.md#your-cell)).
 3. **Add your SoftSIM:** put its profile (one line of hex, [how](docs/getting-started.md#the-sim)) in
    `private/sim/profile.txt`.
 
@@ -235,19 +234,18 @@ I (13552) lte_sockets: udp: sent 29 bytes to 198.51.100.53:53, got 45 bytes back
 I (13554) lte_sockets: step udp: OK after 1538 ms; lowest free heap so far 60872 bytes
 I (15890) lte_sockets: tcp: connected to 198.51.100.53:53, sent 31 bytes, got 47 bytes back
 I (15892) lte_sockets: step tcp: OK after 2337 ms; lowest free heap so far 59920 bytes
-I (15893) lte_sockets: waiting for the link to end and for the next address
-I (63120) lte_sockets: link ended: the link to the tower was lost (stage 12, 0 in a row without an address); next sign-in in 500 ms
-I (70530) lte_sockets: the link ended after 47225 ms, the next address came 7410 ms later
-I (70532) lte_sockets: address now 192.0.2.23, the first was 192.0.2.17 (another one)
+...
 I (72408) lte_sockets: udp: sent 29 bytes to 198.51.100.53:53, got 45 bytes back
 I (72409) lte_sockets: step udp on a new socket after the link loss: OK after 1877 ms; lowest free heap so far 59920 bytes
 I (72410) lte_sockets: done: lookup OK, udp OK, tcp OK, after link loss OK
 ```
 
-The 20 MHz test console (`apps/mhz20`, experimental) signs in on command and reports how far each try got:
+The 20 MHz test console (`apps/mhz20`, experimental) signs in on command and reports how far each try got. It needs no
+files about the cell: it reads all settings from the cell's own broadcast. Leave out the frequency (2650 here) and it
+looks for the cell too:
 
 ```
-lte> a20 attach 8 4 10000 i-am-cabled
+lte> a20 attach 8 4 10000 2650 i-am-cabled
 a20: attempt 1 ret=0 stage=dns_reply rnti=0x003d cfo=410 ppb=9617
 a20: bearer ip=192.0.2.31 dns=198.51.100.53
 a20: attempt 2 ret=-110 stage=dns_sent rnti=0x0042 cfo=-120 ppb=9580
@@ -257,6 +255,27 @@ a20: funnel attempts=8 prach=8 rar=8 msg3=8 msg4=8 setup_complete=8 auth=7 secur
 </details>
 
 Step by step, with hardware, crystal and troubleshooting: **[Getting started](docs/getting-started.md)**.
+
+## A test cell on one board (lab)
+
+`apps/cell_tower` is the other side: one ESP32-S3 acts as a small **LTE test cell**, with just enough core network
+behind it to check a test SIM and give out an IP address. It is new and experimental.
+
+> **Shielded lab or licence only.** Transmission is off by default: it needs a build setting and a start command. Turn
+> it on only for a board that is cabled, through attenuators, inside a shielded lab, or where you hold a licence for
+> the frequency. Use only your own test devices. **Nobody can make a call on this cell, not even an
+> emergency call.**
+
+| Works today (over a cable) | Not yet |
+|---|---|
+| ✅ Our scanner on a second S3 reads the cell (MIB, SIB1, SIB2) | ⬜ Timing corrections from the cell (it already steers the phone's power for data) |
+| ✅ One Android phone with a test SIM signed in: SIM check in both directions, encryption, IP address | ⬜ More than one phone at a time |
+| ✅ Ping and DNS lookups answered; that phone held the link for 15 minutes, 900 of 900 pings (with a build a few hours older than this one) | 🧪 Our own S3 phone on our own cell: works in the lab with a special build of the cell |
+
+Limits: one board, so it sends and listens in turns (half duplex); band 1, 10 MHz; one phone at a time; no calls. It
+takes only test SIMs with a test or private network code (MCC 001 or 999) and refuses to start with any other.
+
+What you need, how to build it and how to start it: [Getting started](docs/getting-started.md#the-test-cell).
 
 ## Join in
 
@@ -268,9 +287,11 @@ Step by step, with hardware, crystal and troubleshooting: **[Getting started](do
 |---|---|
 | Scanner details for 20 MHz, 5 and 15 MHz cells, TDD | ⬜ |
 | 20 MHz: DNS every time, then sockets (needs less memory) | 🧪 |
-| Longer links (today a link ends after about a minute, then reconnects) | ⬜ |
+| Longer links (the one-minute limit is gone; long runs are being tested) | 🧪 |
 | Faster uplink (today 0.4 to 2 s per small packet) | ⬜ |
-| Signing in to any cell without per-cell tables | ⬜ |
+| 10 MHz: signing in to any cell without per-cell tables (built, being tested) | 🧪 |
+| Test cell: two phones at a time (tried in the lab, not in this code) | ⬜ |
+| 5G beyond the scanner: no 5G phone and no 5G test cell here | ⬜ |
 | IPv6, SMS, roaming, power saving | ⬜ |
 
 ## Docs
@@ -283,9 +304,9 @@ Step by step, with hardware, crystal and troubleshooting: **[Getting started](do
 <details>
 <summary><b>Limits</b></summary>
 
-- **One cell per build** for connecting: its frequency and cell number are build settings, with tables made for
-  that cell number ([your cell](docs/getting-started.md#your-cell)). At 10 MHz the random access follows the
-  cell's settings (preamble made on the chip; PRACH configurations 0-15); at 20 MHz it is fixed (configuration 3).
+- **One frequency per build** at 10 MHz ([your cell](docs/getting-started.md#your-cell)); the cell there is found and
+  read on the chip. The 20 MHz console looks for its frequency too.
+  The random access follows the cell's settings (preamble made on the chip; PRACH configurations 0-15).
 - **Boards:** tested on our ESP32-S3-WROOM-1U board. Any ESP32-S3 with 4 MB flash or more should work (same chip
   and radio); modules with octal flash may need another flash mode in `menuconfig`.
 - **Crystal correction per board:** run the scanner once (it stores the value), or set `LTE_BOARD_XTAL_PPB`.
@@ -293,8 +314,8 @@ Step by step, with hardware, crystal and troubleshooting: **[Getting started](do
   2110-2200, 2350-2360 and 2620-2690 MHz (all or part of bands 2, 4, 23, 25, 30, 66, 70): untested. It names TDD
   cells but reads no more of them, may miss extended-CP cells (rare); operator and area details come from 10 MHz
   cells with 2 ports; weak cells may show without details.
-- **Links are short:** a link ends after about one minute (or 20 uplink packets); the library then connects
-  again by itself. Apps must expect lost packets and reconnects.
+- **Links can end** at any time (the cell lets go, or a packet is lost for good); the library then connects again by
+  itself. Apps must expect lost packets and reconnects.
 - **Small packets:** MTU 80 bytes: keep UDP payloads to 52 bytes.
 - **The radio owns CPU core 1** while connected: run your tasks on core 0.
 - **SoftSIM in RAM only:** load the profile after every reset.
@@ -308,16 +329,20 @@ Step by step, with hardware, crystal and troubleshooting: **[Getting started](do
 | `apps/cell_scan` | The cell scanner (receive only, no SIM): the default firmware |
 | `apps/lte_sockets` | Example: 10 MHz, DNS + UDP + TCP |
 | `apps/mhz20` | Test console for the 20 MHz cell |
-| `components/lte_netif` | The network interface: the only API an app needs |
-| `components/lte_ue` | LTE protocol stack (connection, session, NAS, RRC, PDCP, SoftSIM) |
-| `components/lte_phy` | LTE signal processing, shared |
-| `components/phy10` | LTE signal processing, 10 MHz |
-| `components/lte20` | LTE signal processing, 20 MHz (experimental) |
-| `components/esp_sdr` | Drives the S3 radio as a software radio |
-| `components/sdr_os` | Tasks and console glue |
-| `components/board_xtal` | The board's crystal correction, kept in flash |
+| `apps/cell_tower` | The test cell (lab only) |
+| `components/modem/lte_netif` | The network interface: the only API an app needs |
+| `components/modem/lte_ue` | LTE protocol stack (connection, session, NAS, RRC, PDCP, SoftSIM) |
+| `components/common/lte_phy` | LTE signal processing, shared |
+| `components/modem/phy10` | LTE signal processing, 10 MHz |
+| `components/modem/lte20` | LTE signal processing, 20 MHz (experimental) |
+| `components/common/esp_sdr` | Drives the S3 radio as a software radio |
+| `components/common/sdr_os` | Tasks and console glue |
+| `components/common/board_xtal` | The board's crystal correction, kept in flash |
+| `components/common/lte_sec` | LTE keys, encryption and integrity, shared by phone and test cell |
+| `components/tower/enb` | The test cell's radio side |
+| `components/tower/core` | The test cell's small core network: SIM check, sign-in, IP address |
 | `docs/flash` | Browser flashing page for the scanner |
-| `scripts/` | SoftSIM loader, table generators (`cell_tables.c`: your cell's tables), `lab/`: board test scripts |
+| `scripts/` | SoftSIM loader, `lab/`: board test scripts |
 | `third_party/` | Copied files from srsRAN, esp-dsp, esp-sdr, onomondo-uicc |
 | `private/` | Your lab's cell settings and SoftSIM: example values here, yours stay unpublished ([how](docs/getting-started.md#the-private-folder)) |
 </details>
@@ -327,6 +352,6 @@ Step by step, with hardware, crystal and troubleshooting: **[Getting started](do
 **GNU AGPL-3.0** ([LICENSE](LICENSE)): use it, change it, share it; keep the credits, and publish the source of
 anything you build on it, even when it is only used over a network. Parts come from
 [srsRAN 4G](https://github.com/srsran/srsRAN_4G) (AGPL-3.0) and [ESPARGOS esp-sdr](https://github.com/ESPARGOS/esp-sdr)
-(GPL-3.0-or-later, `components/esp_sdr`). Thanks to [esp-sdr-zephyr](https://github.com/cyber-murmel/esp-sdr-zephyr),
+(GPL-3.0-or-later, `components/common/esp_sdr`). Thanks to [esp-sdr-zephyr](https://github.com/cyber-murmel/esp-sdr-zephyr),
 the port this project started from. See each file's SPDX header and [third_party/README.md](third_party/README.md).
 The dev board photo `docs/img/devkitc-1.jpg` is Espressif's ([esp-dev-kits](https://github.com/espressif/esp-dev-kits), Apache-2.0).
