@@ -63,7 +63,8 @@ static void add_segments(struct esp_sdr_rx_span *span, const uint32_t *bank, uin
 	}
 }
 
-IRAM_ATTR static int span_locked(uint32_t rate_bits, size_t count, uint64_t at_cycle,
+/* noinline: inlined, it ran from flash in its caller, and a cache miss moved t0 against the start by ~80 samples. */
+IRAM_ATTR __attribute__((noinline)) static int span_locked(uint32_t rate_bits, size_t count, uint64_t at_cycle,
 				 esp_sdr_rx_span_fn_t fn, void *user, struct esp_sdr_rx_span *span)
 {
 	const uint32_t ctrl = DUMP_CTRL_CIRCULAR | rate_bits;

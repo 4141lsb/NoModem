@@ -13,18 +13,10 @@
 #include "esp_sdr/dl_decode.h"
 #include "esp_sdr/esp_sdr_rx.h"
 #include "srsran/phy/phch/ra.h"
-#if CONFIG_LTE_PHY_ANY_CELL
-#include "cell_regs.h" /* made at run time for the cell found */
-#else
-#include <pdcch_regs.h> /* the cell's tables: here, or CONFIG_LTE_CELL_DIR's */
-#endif
+#include "cell_regs.h"
 #include "esp_sdr/esp_sdr_tx.h"
 
 #include "lte_phy_internal.h"
-
-#if !CONFIG_LTE_PHY_ANY_CELL
-_Static_assert(CELL_TAB_PCI == ESP_SDR_DL_PCI, "pdcch_regs.h is made for another cell (scripts/cell_tables.c)");
-#endif
 
 /* -O3 for the grant and Msg4 deadline; cold paths (cell search, MIB/SI, EVM test) stay small to save flash. */
 #define DL_COLD __attribute__((cold))
@@ -54,9 +46,10 @@ static void sym_offsets(int* off)
 /* CRS channel estimation + validation */
 #include "srsran/phy/common/sequence.h"
 /* Physical cell id the DL chain works on (esp_sdr_dl_set_pci()). */
-static int g_pci = ESP_SDR_DL_PCI;
+static int g_pci = -1;
 #define PCI g_pci
 void esp_sdr_dl_set_pci(int pci) { g_pci = pci; }
+int esp_sdr_dl_get_pci(void) { return g_pci; }
 
 #define NCRS 100                 /* 2 per PRB * 50 */
 #define MAXPRB 110
@@ -66,6 +59,9 @@ void esp_sdr_dl_set_pci(int pci) { g_pci = pci; }
 static float g_cfo_hz;
 void esp_sdr_dl_set_cfo(float hz) { g_cfo_hz = hz; }
 float esp_sdr_dl_get_cfo(void) { return g_cfo_hz; }
+/* The receiver's own DC, from the last full sync. Left in, the CFO correction moves it between the subcarriers at the
+ * carrier's centre: with 20 counts on a weak signal the data blocks there fail from 2.3 kHz on, the DCIs do not. */
+static float g_dc_i, g_dc_q;
 
 /* sc16 block-float FFT path: the fast path scales the resampled td to int16, runs fft1024_fwd_sc16 (~4x the
  * float kernel) and widens back; other demods use the float FFT. */
@@ -98,14 +94,15 @@ static __attribute__((noclone)) void demod_full_symbol(const uint32_t *w, int nw
 	int base = (int)(pos0 / RS_UP);
 	int ph = (int)(pos0 - (long)base * RS_UP);
 	if (ph < 0) { ph += RS_UP; base--; }
+	const float dc_i = g_dc_i, dc_q = g_dc_q;	/* not read again in the loop */
 	const float inv_up = 1.0f / (float)RS_UP;
 	bool all_samples = base >= 0 && base + (NFFT * RS_DOWN) / RS_UP + 2 <= nw;
 	uint32_t first_word = capture_word(w, nw, base, all_samples);
-	float a0r = esp_sdr_rx_i(first_word), a0i = esp_sdr_rx_q(first_word);
+	float a0r = esp_sdr_rx_i(first_word) - dc_i, a0i = esp_sdr_rx_q(first_word) - dc_q;
 	for (int i = 0; i < NFFT; i++) {
 		float frac = (float)ph * inv_up;
 		uint32_t next = capture_word(w, nw, ++base, all_samples);
-		float a1r = esp_sdr_rx_i(next), a1i = esp_sdr_rx_q(next);
+		float a1r = esp_sdr_rx_i(next) - dc_i, a1i = esp_sdr_rx_q(next) - dc_q;
 		float xr = a0r + (a1r - a0r) * frac;
 		float xi = a0i + (a1i - a0i) * frac;
 		/* At 25/24 the right endpoint becomes the next left one, except when the phase wraps. */
@@ -115,8 +112,8 @@ static __attribute__((noclone)) void demod_full_symbol(const uint32_t *w, int nw
 		if (ph >= RS_UP) {
 			ph -= RS_UP;
 			next = capture_word(w, nw, ++base, all_samples);
-			a0r = esp_sdr_rx_i(next);
-			a0i = esp_sdr_rx_q(next);
+			a0r = esp_sdr_rx_i(next) - dc_i;
+			a0i = esp_sdr_rx_q(next) - dc_q;
 		}
 		float outr, outi;
 		if (cfo_on) {
@@ -163,14 +160,15 @@ static void demod_fast16(const uint32_t *w, int nw, int start, int osym, int16_t
 	int base = (int)(pos0 / RS_UP);
 	int ph = (int)(pos0 - (long)base * RS_UP);
 	if (ph < 0) { ph += RS_UP; base--; }
+	const float dc_i = g_dc_i, dc_q = g_dc_q;	/* not read again in the loop */
 	const float inv_up = 1.0f / (float)RS_UP;
 	bool all_samples = base >= 0 && base + (NFFT * RS_DOWN) / RS_UP + 2 <= nw;
 	uint32_t first_word = capture_word(w, nw, base, all_samples);
-	float a0r = esp_sdr_rx_i(first_word), a0i = esp_sdr_rx_q(first_word);
+	float a0r = esp_sdr_rx_i(first_word) - dc_i, a0i = esp_sdr_rx_q(first_word) - dc_q;
 	for (int i = 0; i < NFFT; i++) {
 		float frac = (float)ph * inv_up;
 		uint32_t next = capture_word(w, nw, ++base, all_samples);
-		float a1r = esp_sdr_rx_i(next), a1i = esp_sdr_rx_q(next);
+		float a1r = esp_sdr_rx_i(next) - dc_i, a1i = esp_sdr_rx_q(next) - dc_q;
 		float xr = a0r + (a1r - a0r) * frac;
 		float xi = a0i + (a1i - a0i) * frac;
 		ph += RS_DOWN - RS_UP;
@@ -179,8 +177,8 @@ static void demod_fast16(const uint32_t *w, int nw, int start, int osym, int16_t
 		if (ph >= RS_UP) {
 			ph -= RS_UP;
 			next = capture_word(w, nw, ++base, all_samples);
-			a0r = esp_sdr_rx_i(next);
-			a0i = esp_sdr_rx_q(next);
+			a0r = esp_sdr_rx_i(next) - dc_i;
+			a0i = esp_sdr_rx_q(next) - dc_q;
 		}
 		float outr, outi;
 		if (cfo_on) {
@@ -628,6 +626,8 @@ int esp_sdr_dl_sync_timing(const uint32_t* words, int n, int* slot16_out)
 		sum_q += esp_sdr_rx_q(words[k]);
 	}
 	const float mi = (float)sum_i / (float)n, mq = (float)sum_q / (float)n, mm = mi * mi + mq * mq;
+	g_dc_i = mi;
+	g_dc_q = mq;
 	/* fr += (a - m) conj(b - m) per bin: integer products per FBIN samples, mean terms once per group. */
 	for (int k0 = 0, b = 0; k0 + lag < n; k0 += FBIN, b = b + 1 == NFB ? 0 : b + 1) {
 		const int k1 = k0 + FBIN < n - lag ? k0 + FBIN : n - lag;
@@ -676,30 +676,126 @@ int esp_sdr_dl_sync_timing(const uint32_t* words, int n, int* slot16_out)
 	return 0;
 }
 
-/* Per slot and CRS symbol: r_i+1 conj(r_i) of the port-0 CRS as a power of j, built once per PCI. NULL without
- * scratch. */
+/* r_i+1 conj(r_i) of the port-0 CRS in slot ns, symbol 0 or 4 (li), as a power of j. */
+static void crs_quarters(int ns, int li, uint8_t quarter[NCRS - 1], cplxf *ref, float *buf)
+{
+	int kpos[NCRS];
+	crs_ref(ns, li ? 4 : 0, li, ref, kpos, buf);
+	for (int i = 0; i + 1 < NCRS; i++) {
+		const cplxf y = ref[i + 1] * conjf(ref[i]);
+		quarter[i] = fabsf(crealf(y)) >= fabsf(cimagf(y)) ? (crealf(y) > 0 ? 0 : 2) : (cimagf(y) > 0 ? 1 : 3);
+	}
+}
+
+/* crs_quarters() of every slot and CRS symbol, built once per PCI. NULL without scratch. */
 static const uint8_t (*dl_sync_crs_quarters(void))[2][NCRS - 1]
 {
 	static uint8_t table[20][2][NCRS - 1];
 	static int built_pci = -1;
 	if (built_pci == (int)PCI) return table;
-	float *buf = malloc(sizeof(float) * (2 * MAXPRB + 2 * NCRS + 8) + (sizeof(cplxf) + sizeof(int)) * NCRS);
+	float *buf = malloc(sizeof(float) * (2 * MAXPRB + 2 * NCRS + 8) + sizeof(cplxf) * NCRS);
 	if (!buf) return NULL;
 	for (int ns = 0; ns < 20; ns++) {
-		for (int li = 0; li < 2; li++) {
-			cplxf *ref = (cplxf *)(buf + 2 * MAXPRB + 2 * NCRS + 8);
-			int *kpos = (int *)(ref + NCRS);
-			crs_ref(ns, li ? 4 : 0, li, ref, kpos, buf);
-			for (int i = 0; i + 1 < NCRS; i++) {
-				const cplxf y = ref[i + 1] * conjf(ref[i]);
-				table[ns][li][i] = fabsf(crealf(y)) >= fabsf(cimagf(y)) ? (crealf(y) > 0 ? 0 : 2) :
-											   (cimagf(y) > 0 ? 1 : 3);
-			}
-		}
+		for (int li = 0; li < 2; li++) crs_quarters(ns, li, table[ns][li], (cplxf *)(buf + 2 * MAXPRB + 2 * NCRS + 8), buf);
 	}
 	free(buf);
 	built_pci = (int)PCI;
 	return table;
+}
+
+/* The first symbol of a slot is one of 7 in a row: each against the CRS of all 504 cells and 20 slots, by the coherence of
+ * neighbouring CRS REs as below (int8 products: 8 KB). */
+DL_COLD int esp_sdr_dl_find_pci(const uint32_t *words, int n)
+{
+	int slot16, best = -1;
+	if (esp_sdr_dl_sync_timing(words, n, &slot16)) return -1;
+	pusch_arena_reset();
+	cplxf *td = pusch_arena_alloc(sizeof(cplxf) * NFFT), *ref = pusch_arena_alloc(sizeof(cplxf) * NCRS);
+	float *buf = pusch_arena_alloc(sizeof(float) * (2 * MAXPRB + 2 * NCRS + 8));
+	int8_t (*x)[6][NCRS - 1][2] = pusch_arena_alloc(7 * sizeof(*x));
+	if (!td || !ref || !buf || !x) return -1;
+	for (int j = 0; j < 7; j++) {
+		demod_symbol(words, n, (int)floorf(((float)slot16 + 83.33f + (float)j * 1141.67f) * 0.96f + 0.5f) - CP0, 0, td);
+		for (int s = 0; s < 6; s++) {
+			float mean = 1e-9f;
+			for (int i = 0; i + 1 < NCRS; i++) mean += cabsf(grid_at(td, 6 * i + s) * grid_at(td, 6 * i + 6 + s)) / (NCRS - 1);
+			for (int i = 0; i + 1 < NCRS; i++) {
+				const cplxf v = 40.0f / mean * grid_at(td, 6 * i + s) * conjf(grid_at(td, 6 * i + 6 + s));
+				x[j][s][i][0] = (int8_t)fmaxf(-127, fminf(127, crealf(v)));
+				x[j][s][i][1] = (int8_t)fmaxf(-127, fminf(127, cimagf(v)));
+			}
+		}
+	}
+	int top = 40 * (NCRS - 1) / 2;	/* coherence 0.5 */
+	for (g_pci = 0; g_pci < 504; g_pci++) {
+		for (int ns = 0; ns < 20; ns++) {
+			uint8_t q[NCRS - 1];
+			crs_quarters(ns, 0, q, ref, buf);
+			for (int j = 0; j < 7; j++) {
+				int sum = 0;	/* Re(x j^q) */
+				for (int i = 0; i + 1 < NCRS && (i != NCRS / 3 || sum > 8 * i); i++) {	/* 0.2 so far, or no use */
+					const int v = x[j][g_pci % 6][i][q[i] & 1U];
+					sum += q[i] == 1U || q[i] == 2U ? -v : v;
+				}
+				if (sum > top) top = sum, best = g_pci;
+			}
+		}
+	}
+	g_pci = best;
+	return best < 0 ? -1 : 0;
+}
+
+/* Fine CFO from the CRS of subframe sf at start, added to the CFO in force: symbols 0/7 and 4/11 (0.5 ms apart,
+ * ambiguous every 2 kHz); 4 -> 7 (unambiguous to +-2.3 kHz) picks the branch. *coh: the CRS coherence there. */
+int esp_sdr_dl_track_cfo(const uint32_t *words, int n, int start, int sf, float *coh)
+{
+	pusch_arena_reset();
+	cplxf* td2 = pusch_arena_alloc(sizeof(cplxf) * NFFT);
+	cplxf* hs = pusch_arena_alloc(sizeof(cplxf) * NCRS * 4);
+	cplxf* ref2 = pusch_arena_alloc(sizeof(cplxf) * NCRS);
+	float* sb2 = pusch_arena_alloc(sizeof(float) * (2 * MAXPRB + 2 * NCRS + 8));
+	if (!td2 || !hs || !ref2 || !sb2) return -13;
+	static const int8_t cs[4] = {0, 4, 7, 11};
+	for (int c = 0; c < 4; c++) {
+		int kp[NCRS];
+		demod_symbol(words, n, start, cs[c], td2);
+		crs_ref(2 * sf + (c >= 2), (c & 1) ? 4 : 0, c & 1, ref2, kp, sb2);
+		for (int i = 0; i < NCRS; i++) hs[c * NCRS + i] = grid_at(td2, kp[i]) * conjf(ref2[i]);
+	}
+	const cplxf *h0 = hs, *h4 = hs + NCRS, *h7 = hs + 2 * NCRS, *h11 = hs + 3 * NCRS;
+	double pr = 0, pi = 0, mr = 0, mi = 0;
+	for (int i = 0; i < NCRS; i++) {
+		cplxf x = h7[i] * conjf(h0[i]) + h11[i] * conjf(h4[i]);
+		pr += crealf(x); pi += cimagf(x);
+	}
+	/* h7[i] at 6i + s0, h4[j] at 6j + s4 (s4 = s0 + 3 mod 6): neighbours j = i, i+1 when s4 < s0, else i-1, i. */
+	const int s0 = PCI % 6, jo = ((s0 + 3) % 6 < s0) ? 0 : -1;
+	for (int i = 1; i + 1 < NCRS; i++) {
+		cplxf hi4 = 0.5f * (h4[i + jo] + h4[i + jo + 1]);
+		cplxf x = h7[i] * conjf(hi4);
+		mr += crealf(x); mi += cimagf(x);
+	}
+	const double t_p = 0.5e-3, t_m = 3296.0 / 15.36e6;
+	double fp = atan2(pi, pr) / (2.0 * M_PI * t_p);
+	double fm = atan2(mi, mr) / (2.0 * M_PI * t_m);
+	double best_f = fp, bd = 1e9;
+	for (int m = -2; m <= 2; m++) {
+		double c = fp + m / t_p;
+		double d = fabs(c - fm);
+		if (d < bd) { bd = d; best_f = c; }
+	}
+	g_cfo_hz += (float)best_f;
+	/* The coherence esp_sdr_rar_chest_test gives at start, from the same 4 CRS symbols. */
+	double cn = 0, cd = 0;
+	for (int c = 0; c < 4; c++) {
+		const cplxf* hc = hs + c * NCRS;
+		for (int i = 0; i + 1 < NCRS; i++) {
+			cn += crealf(hc[i] * conjf(hc[i + 1]));
+			cd += cabsf(hc[i]) * cabsf(hc[i + 1]);
+		}
+	}
+	*coh = (float)(cn / (cd + 1e-9));
+	return 0;
 }
 
 int esp_sdr_dl_sync(const uint32_t* words, int n, int* start11_out, int* sf_out, float* coh_out,
@@ -801,56 +897,7 @@ int esp_sdr_dl_sync(const uint32_t* words, int n, int* start11_out, int* sf_out,
 			if (coh > bc) { bc = coh; fst = bst + d; }
 		}
 	}
-	/* 4) fine CFO from the CRS: symbols 0/7 and 4/11 (0.5 ms apart, ambiguous every 2 kHz); 4 -> 7 (unambiguous to
-	 * +-2.3 kHz) picks the branch. */
-	{
-		pusch_arena_reset();
-		cplxf* td2 = pusch_arena_alloc(sizeof(cplxf) * NFFT);
-		cplxf* hs = pusch_arena_alloc(sizeof(cplxf) * NCRS * 4);
-		cplxf* ref2 = pusch_arena_alloc(sizeof(cplxf) * NCRS);
-		float* sb2 = pusch_arena_alloc(sizeof(float) * (2 * MAXPRB + 2 * NCRS + 8));
-		if (!td2 || !hs || !ref2 || !sb2) return -13;
-		static const int8_t cs[4] = {0, 4, 7, 11};
-		for (int c = 0; c < 4; c++) {
-			int kp[NCRS];
-			demod_symbol(words, n, fst, cs[c], td2);
-			crs_ref(2 * bsf + (c >= 2), (c & 1) ? 4 : 0, c & 1, ref2, kp, sb2);
-			for (int i = 0; i < NCRS; i++) hs[c * NCRS + i] = grid_at(td2, kp[i]) * conjf(ref2[i]);
-		}
-		const cplxf *h0 = hs, *h4 = hs + NCRS, *h7 = hs + 2 * NCRS, *h11 = hs + 3 * NCRS;
-		double pr = 0, pi = 0, mr = 0, mi = 0;
-		for (int i = 0; i < NCRS; i++) {
-			cplxf x = h7[i] * conjf(h0[i]) + h11[i] * conjf(h4[i]);
-			pr += crealf(x); pi += cimagf(x);
-		}
-		/* h7[i] at 6i + s0, h4[j] at 6j + s4 (s4 = s0 + 3 mod 6): neighbours j = i, i+1 when s4 < s0, else i-1, i. */
-		const int s0 = PCI % 6, jo = ((s0 + 3) % 6 < s0) ? 0 : -1;
-		for (int i = 1; i + 1 < NCRS; i++) {
-			cplxf hi4 = 0.5f * (h4[i + jo] + h4[i + jo + 1]);
-			cplxf x = h7[i] * conjf(hi4);
-			mr += crealf(x); mi += cimagf(x);
-		}
-		const double t_p = 0.5e-3, t_m = 3296.0 / 15.36e6;
-		double fp = atan2(pi, pr) / (2.0 * M_PI * t_p);
-		double fm = atan2(mi, mr) / (2.0 * M_PI * t_m);
-		double best_f = fp, bd = 1e9;
-		for (int m = -2; m <= 2; m++) {
-			double c = fp + m / t_p;
-			double d = fabs(c - fm);
-			if (d < bd) { bd = d; best_f = c; }
-		}
-		g_cfo_hz += (float)best_f;
-		/* The coherence esp_sdr_rar_chest_test gives at fst, from the same 4 CRS symbols. */
-		double cn = 0, cd = 0;
-		for (int c = 0; c < 4; c++) {
-			const cplxf* hc = hs + c * NCRS;
-			for (int i = 0; i + 1 < NCRS; i++) {
-				cn += crealf(hc[i] * conjf(hc[i + 1]));
-				cd += cabsf(hc[i]) * cabsf(hc[i + 1]);
-			}
-		}
-		bc = (float)(cn / (cd + 1e-9));
-	}
+	if (esp_sdr_dl_track_cfo(words, n, fst, bsf, &bc)) return -13;
 	*start11_out = fst; *sf_out = bsf; *coh_out = bc;
 	return 0;
 }
@@ -1382,10 +1429,8 @@ static __attribute__((noipa)) /* keeps the measured code */ int phich_from_captu
 			      unsigned rb_start, float *correlation, uint16_t rnti, int *adaptive,
 			      struct esp_sdr_ul_grant *grant)
 {
-	/* srsran_regs_init for the cell, 50 PRB, normal CP, PHICH normal Ng=1 (pdcch_regs.h). */
-	static const uint16_t regs[7][3] = CELL_PHICH_REGS;
 	if (adaptive) *adaptive = 0;
-	if (PCI != ESP_SDR_DL_PCI || subframe < 0 || subframe >= 10 || rb_start >= 50) {
+	if (PCI != CELL_TAB_PCI || subframe < 0 || subframe >= 10 || rb_start >= 50) {
 		return -EINVAL;
 	}
 
@@ -1408,7 +1453,7 @@ static __attribute__((noipa)) /* keeps the measured code */ int phich_from_captu
 	float projection[3] = {0};
 	for (int r = 0; r < 3; r++) {
 		float soft[8];
-		pdcch_reg_llr(fft, control.h0, control.h1, regs[group][r], 0, soft, true, false);
+		pdcch_reg_llr(fft, control.h0, control.h1, cell_phich_regs[group][r], 0, soft, true, false);
 		for (unsigned i = 0; i < 4; i++) {
 			float re = soft[2 * i], im = soft[2 * i + 1];
 			float v = (sequence & 4) ? im - re : re + im;
@@ -1919,7 +1964,7 @@ int esp_sdr_ul_grant_from_capture_until(const uint32_t *words, int n, int start,
 					uint16_t rnti, struct esp_sdr_ul_grant *grant,
 					uint32_t deadline)
 {
-	if (PCI != ESP_SDR_DL_PCI || subframe < 0 || subframe >= 10) return -EINVAL;
+	if (PCI != CELL_TAB_PCI || subframe < 0 || subframe >= 10) return -EINVAL;
 
 	const size_t grid_bytes = sizeof(cplxf) * NFFT;
 	pusch_arena_reset();

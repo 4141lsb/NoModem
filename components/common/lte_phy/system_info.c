@@ -41,7 +41,7 @@ int esp_sdr_sib1_parse(const uint8_t *sib1, int size, struct esp_sdr_sib1_cell *
 	rrc_read(&in, 6); /* q-RxLevMin */
 	if (level_offset) rrc_read(&in, 3);
 	if (fields & 4) rrc_read(&in, 6); /* p-Max */
-	rrc_read(&in, 6); /* freqBandIndicator */
+	cell.band = rrc_read(&in, 6) + 1; /* freqBandIndicator */
 	unsigned schedules = rrc_read(&in, 5) + 1;
 	for (unsigned i = 0; i < schedules; i++) {
 		unsigned period = rrc_read(&in, 3);
@@ -78,7 +78,7 @@ int esp_sdr_sib2_parse(const uint8_t *si, size_t size, struct esp_sdr_sib2_rach 
 		if (barring & 2) rrc_read(&in, 12);
 		if (barring & 1) rrc_read(&in, 12);
 	}
-	rrc_read(&in, 1); /* RadioResourceConfigCommonSIB extension flag. */
+	const bool extended = rrc_read(&in, 1); /* RadioResourceConfigCommonSIB. */
 	if (rrc_read(&in, 1)) return -ENOTSUP; /* RACH-ConfigCommon extensions. */
 	bool group_a = rrc_read(&in, 1);
 	unsigned preambles = 4 * (rrc_read(&in, 4) + 1);
@@ -88,7 +88,9 @@ int esp_sdr_sib2_parse(const uint8_t *si, size_t size, struct esp_sdr_sib2_rach 
 		rach.group_a_preambles = 4 * (rrc_read(&in, 4) + 1);
 		rrc_read(&in, 5); /* messageSizeGroupA and messagePowerOffsetGroupB. */
 	}
-	rrc_read(&in, 13); /* Power ramping parameters, preambleTransMax, ra-ResponseWindowSize. */
+	rrc_read(&in, 10); /* Power ramping parameters, preambleTransMax. */
+	const unsigned window = rrc_read(&in, 3);
+	rach.rar_window = window < 7 ? window + 2 : 10; /* ra-ResponseWindowSize: 2..8, 10 subframes. */
 	rach.contention_timer = 8 * (rrc_read(&in, 3) + 1);
 	rach.max_msg3_tx = rrc_read(&in, 3) + 1;
 	rrc_read(&in, 7); /* BCCH modification period and paging configuration. */
@@ -109,6 +111,15 @@ int esp_sdr_sib2_parse(const uint8_t *si, size_t size, struct esp_sdr_sib2_rach 
 	if (in.truncated || rach.root > 837 || rach.group_a_preambles > preambles ||
 	    rach.prach_rb > 94 || rach.pucch_delta_shift > 3 || rach.pucch_cqi_prbs > 98) {
 		return -EBADMSG;
+	}
+	if ((fields & 1) && !extended) {
+		rrc_read(&in, 19); /* ue-TimersAndConstants */
+		const unsigned freq = rrc_read(&in, 2); /* ul-CarrierFreq, ul-Bandwidth, additionalSpectrumEmission */
+		rrc_read(&in, (freq & 2 ? 16 : 0) + (freq & 1 ? 3 : 0) + 5);
+		/* mbsfn-SubframeConfigList: one entry for every frame, a bit for each of subframes 1 2 3 6 7 8. */
+		const unsigned entry = rrc_read(&in, 10), map = rrc_read(&in, 6);
+		if (!in.truncated && entry == 0) rach.mbsfn = (uint16_t)((map & 1) << 8 | (map & 2) << 6 | (map & 4) << 4 |
+									(map & 8) | (map & 16) >> 2 | (map & 32) >> 4);
 	}
 	*out = rach;
 	return 0;

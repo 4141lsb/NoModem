@@ -26,13 +26,13 @@
 
 /* The project settings the radio timing was built on (all in sdkconfig.lte). */
 #if CONFIG_FREERTOS_HZ != 1000
-#error "lte_netif: CONFIG_FREERTOS_HZ must be 1000 (add components/lte_netif/sdkconfig.lte to SDKCONFIG_DEFAULTS)"
+#error "lte_netif: CONFIG_FREERTOS_HZ must be 1000 (add components/modem/lte_netif/sdkconfig.lte to SDKCONFIG_DEFAULTS)"
 #endif
 #ifndef CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240
-#error "lte_netif: the CPU must run at 240 MHz (add components/lte_netif/sdkconfig.lte to SDKCONFIG_DEFAULTS)"
+#error "lte_netif: the CPU must run at 240 MHz (add components/modem/lte_netif/sdkconfig.lte to SDKCONFIG_DEFAULTS)"
 #endif
 #ifdef CONFIG_FREERTOS_UNICORE
-#error "lte_netif: both cores are needed (add components/lte_netif/sdkconfig.lte to SDKCONFIG_DEFAULTS)"
+#error "lte_netif: both cores are needed (add components/modem/lte_netif/sdkconfig.lte to SDKCONFIG_DEFAULTS)"
 #endif
 #ifdef CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1
 #error "lte_netif: the radio task holds core 1 for a whole link: unset CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1"

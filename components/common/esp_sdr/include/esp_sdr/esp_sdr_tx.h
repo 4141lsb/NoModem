@@ -55,6 +55,37 @@ void esp_sdr_tx_loop_end(void);
  * -ETIMEDOUT (a bank did not finish). */
 int esp_sdr_tx_fire_frame(const size_t counts[3], uint32_t target_cycle);
 
+/* A stream: the three banks replayed as slots k = 0, 1, 2, ... back to back, every seam (bank 2 to bank 0 too)
+ * ESP_SDR_SEAM_CYCLES, so three slots last (counts[0] + counts[1] + counts[2]) * 6 + 3 * ESP_SDR_SEAM_CYCLES
+ * cycles at 40 MS/s, exactly, for as long as the stream runs. */
+
+/* What the next slot does. */
+enum esp_sdr_tx_slot {
+	ESP_SDR_TX_SLOT_PLAY, /* its bank plays at its time */
+	ESP_SDR_TX_SLOT_SKIP, /* silent (bank not ready); the slots after it keep their times */
+	ESP_SDR_TX_SLOT_STOP, /* the stream ends when the playing bank does */
+};
+
+/* Called on the firing core, interrupts on, once slot k has started (bank k % 3 plays, or the slot is silent):
+ * bank (k + 2) % 3 has finished and is the caller's to rewrite (bank writes only: never esp_sdr_tx_cpu_own() while
+ * streaming). Returns what slot k + 1 does, before CCOUNT reaches deadline; later, the slot stays silent. */
+typedef enum esp_sdr_tx_slot (*esp_sdr_tx_slot_fn_t)(void *user, uint32_t k, uint32_t deadline);
+
+struct esp_sdr_tx_stream_stats {
+	uint32_t played;  /* slots played */
+	uint32_t skipped; /* slots left silent by the slot function */
+	uint32_t late;    /* slots left silent because the slot function or an interrupt made the arming late */
+};
+
+/* The masked lead before each arming of a stream (an interrupt shorter than this cannot make it late). */
+#define ESP_SDR_TX_STREAM_LEAD_US 10U
+
+/* Stream the banks of an open TX session from slot 0 (bank 0, pre-filled; fn decides the rest), its first sample
+ * at target_cycle (> ESP_SDR_TX_STREAM_LEAD_US ahead, else -ETIME), until fn returns ESP_SDR_TX_SLOT_STOP; stats
+ * (may be NULL) counts as it goes. 0, -EINVAL (counts, fn), -ETIME, -ETIMEDOUT (a bank did not finish). */
+int esp_sdr_tx_fire_stream(const size_t counts[3], uint32_t target_cycle, esp_sdr_tx_slot_fn_t fn, void *user,
+			   struct esp_sdr_tx_stream_stats *stats);
+
 #ifdef __cplusplus
 }
 #endif

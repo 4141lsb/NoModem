@@ -797,7 +797,7 @@ int esp_sdr_dl_crnti_decode(const uint32_t *words, int count, int start, unsigne
 {
 	if (!info) return -EINVAL;
 	*info = (struct esp_sdr_dl_assignment){0};
-	if (!words || count <= 0 || subframe >= 10 || !out || PCI != ESP_SDR_DL_PCI || rnti < 0x000b ||
+	if (!words || count <= 0 || subframe >= 10 || !out || PCI != CELL_TAB_PCI || rnti < 0x000b ||
 	    rnti > 0xfff3 || start < -6000 || start > 9000) {
 		return -EINVAL;
 	}

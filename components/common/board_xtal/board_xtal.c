@@ -18,25 +18,27 @@ static bool ready(bool may_erase)
 	return err == ESP_OK;
 }
 
-int board_xtal_load(int32_t *ppb)
+int board_value_load(const char *name, int32_t *v)
 {
 	nvs_handle_t h;
 	if (!ready(false) || nvs_open(space, NVS_READONLY, &h) != ESP_OK) return -1;
-	const esp_err_t err = nvs_get_i32(h, key, ppb);
+	const esp_err_t err = nvs_get_i32(h, name, v);
 	nvs_close(h);
 	return err == ESP_OK ? 0 : -1;
 }
 
-static int change(const int32_t *ppb)
+static int change(const char *name, const int32_t *v)
 {
 	nvs_handle_t h;
 	if (!ready(true) || nvs_open(space, NVS_READWRITE, &h) != ESP_OK) return -1;
-	esp_err_t err = ppb ? nvs_set_i32(h, key, *ppb) : nvs_erase_key(h, key);
+	esp_err_t err = v ? nvs_set_i32(h, name, *v) : nvs_erase_key(h, name);
 	if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
 	if (err == ESP_OK) err = nvs_commit(h);
 	nvs_close(h);
 	return err == ESP_OK ? 0 : -1;
 }
 
-int board_xtal_store(int32_t ppb) { return change(&ppb); }
-int board_xtal_clear(void) { return change(NULL); }
+int board_value_store(const char *name, int32_t v) { return change(name, &v); }
+int board_xtal_load(int32_t *ppb) { return board_value_load(key, ppb); }
+int board_xtal_store(int32_t ppb) { return change(key, &ppb); }
+int board_xtal_clear(void) { return change(key, NULL); }

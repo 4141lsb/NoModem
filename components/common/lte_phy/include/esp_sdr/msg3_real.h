@@ -69,8 +69,6 @@ void msg3_real_stage_capture_done(size_t words);
 struct lte_ul_symbol;
 typedef int (*msg3_transform_kernel_fn)(const struct lte_ul_symbol *allocation, int symbol,
 					float cfo_step, unsigned native_start, int16_t *out);
-/* PIE transform (true, 10 MHz default) or the C one (false: the 20 MHz image). Set while no render runs. */
-void msg3_real_render_pie_transform(bool on);
 /* Reposition a finished PUSCH waveform after restoring any saved RX prefix. */
 int msg3_real_stage_shift_rb(int delta_rb);
 /* 20 MHz cell: move slots 0 and 1 of a PUCCH frame by their own RB counts (+-49). 0, -EBUSY, -EINVAL, -ENOSPC. */

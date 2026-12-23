@@ -116,10 +116,6 @@ extern int32_t esp_sdr_fofs_khz;
 /* Crystal correction (esp_sdr_set_freq_corr_ppb()). */
 extern int32_t esp_sdr_corr_ppb;
 
-/* PLL setting in whole kHz above base_khz for want_hz with the crystal correction; exact_hz before rounding. */
-int32_t esp_sdr_pll_khz(uint64_t want_hz, uint32_t base_khz, int64_t *exact_hz);
-/* Note the tuning's error (Hz at the PLL) and divider use, for esp_sdr_get_lo_residual_hz(). */
-void esp_sdr_tuned(int64_t pll_err_hz, bool divided);
 /* Tune the LO to esp_sdr_freq_mhz (plus offset). */
 void esp_sdr_tune(void);
 /* The LO plan puts esp_sdr_freq_mhz behind the 5/6 divider (below 2210 MHz). */

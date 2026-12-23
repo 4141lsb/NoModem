@@ -16,19 +16,6 @@
 
 #define INF 10000
 
-#define debug_enabled 0
-
-#if debug_enabled
-#define debug_state                                                                                                    \
-  printf("k=%5d, in=%5d, pa=%3d, out=%5d, alpha=", k, x, parity[k - 1], out);                                          \
-  srsran_vec_fprint_s(stdout, alpha, 8);                                                                               \
-  printf(", beta=");                                                                                                   \
-  srsran_vec_fprint_s(stdout, &beta[8 * (k)], 8);                                                                      \
-  printf("\n");
-#else
-#define debug_state
-#endif
-
 /* MAX-LOG-MAP generic decoder */
 static void map_gen_beta(tdec_gen_t* s, int16_t* input, int16_t* app, int16_t* parity, uint32_t long_cb)
 {
@@ -103,10 +90,6 @@ map_gen_alpha(tdec_gen_t* s, int16_t* input, int16_t* app, int16_t* parity, int1
     old[i] = -INF;
   }
 
-#if debug_enabled
-  int16_t alpha[8];
-#endif
-
   for (k = 1; k < end + 1; k++) {
     x = input[k - 1];
     if (app) {
@@ -115,10 +98,6 @@ map_gen_alpha(tdec_gen_t* s, int16_t* input, int16_t* app, int16_t* parity, int1
     y = parity[k - 1];
 
     xy = x + y;
-
-#if debug_enabled
-    memcpy(alpha, old, sizeof(int16_t) * 8);
-#endif
 
     m_b[0] = old[0];
     m_b[1] = old[3] + y;
@@ -168,7 +147,6 @@ map_gen_alpha(tdec_gen_t* s, int16_t* input, int16_t* app, int16_t* parity, int1
     out           = m1 - m0;
     output[k - 1] = out;
 
-    debug_state;
   }
 }
 

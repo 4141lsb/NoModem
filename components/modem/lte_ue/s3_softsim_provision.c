@@ -34,7 +34,7 @@ static void sqn_reset(void)
 }
 
 /* One attach's SRB1 session (NAS/AS security, PDCP COUNTs, bearer) in RTC slow memory; CK, IK, K_eNB never kept.
- * Serving network defaults to menuconfig's PLMN (LTE_CELL_MCC/MNC) until SIB1's is set. */
+ * The serving network is SIB1's (s3_softsim_set_serving_plmn), read before every sign-in. */
 #define SESSION_MAGIC 0x53524232U /* "SRB2" */
 static SDR_RTC_NOINIT struct {
 	uint32_t magic;
@@ -47,8 +47,6 @@ static struct s3_lte_srb1_session *session(void)
 	if (session_state.magic != SESSION_MAGIC) {
 		ss_memzero(&session_state, sizeof(session_state));
 		s3_lte_srb1_session_start(s);
-		(void)s3_lte_serving_network(CONFIG_LTE_CELL_MCC, CONFIG_LTE_CELL_MNC, CONFIG_LTE_CELL_MNC_DIGITS,
-					     s->nas.sn_id);
 		session_state.magic = SESSION_MAGIC;
 	}
 	s->nas.ue_eea = S3_LTE_NAS_UE_EEA;
@@ -143,7 +141,7 @@ int s3_softsim_hold_first(const uint8_t **pdu)
 	return rc;
 }
 
-int s3_softsim_hold_next(unsigned k, unsigned delta)
+int s3_softsim_hold_next(unsigned k)
 {
 	uint8_t *slot = hold_slot[k & 1U];
 	const struct s3_lte_srb1_tx *tx = &up_state.tx;
@@ -151,7 +149,14 @@ int s3_softsim_hold_next(unsigned k, unsigned delta)
 	const size_t n = hold_take(slot);
 	if (!n) return -EAGAIN;
 	return s3_lte_up_ip_next(&up_state, &session()->as, slot, sizeof(hold_slot[0]),
-				 slot + S3_LTE_PDCP_DRB_HEADER, n, k, delta);
+				 slot + S3_LTE_PDCP_DRB_HEADER, n, k);
+}
+
+int s3_softsim_udp_next(void)
+{
+	static uint8_t slot[2][S3_LTE_UP_UL_BYTES];
+
+	return s3_lte_up_dns_next(&up_state, &session()->as, slot[up_state.query & 1U]);
 }
 
 void s3_softsim_udp_swap(struct s3_lte_srb1_tx *tx)
@@ -210,18 +215,9 @@ void s3_softsim_udp_knocked(void)
 	r->loops = (uint8_t)MIN(r->loops, udp_resend_loops() - 2U);
 }
 
-void s3_softsim_udp_resend_done(int sr, int seed)
+void s3_softsim_udp_resend_done(void)
 {
-	struct s3_lte_rlc_retx *r = &up_state.retx;
-	r->loops++;
-	for (unsigned i = 0; i < r->logs; i++) {
-		struct s3_lte_rlc_retx_log *row = &r->log[i];
-		if (row->result == S3_LTE_RLC_RETX_MAX || row->seed >= 0) continue;
-		row->sr = (int16_t)sr;
-		row->seed = (int16_t)seed;
-		row->result = sr < 0 ? S3_LTE_RLC_RETX_NO_SR : seed < 0 ? S3_LTE_RLC_RETX_NO_SEED :
-			      S3_LTE_RLC_RETX_UNSENT;
-	}
+	up_state.retx.loops++;
 }
 
 int s3_softsim_set_serving_plmn(unsigned mcc, unsigned mnc, unsigned mnc_digits)

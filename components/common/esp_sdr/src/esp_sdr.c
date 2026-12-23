@@ -15,6 +15,7 @@
 #include "rx_lo.h"
 #include "rx_tuning.h"
 
+#include "esp_sdr_pll.h"
 #include "esp_sdr_priv.h"
 
 /* The three dump banks never go to the heap; radio_guard.ld keeps the static image below them. */
@@ -35,9 +36,6 @@ static bool is_channel(uint32_t mhz)
 {
 	return (mhz >= 2412U && mhz <= 2472U && (mhz - 2412U) % 5U == 0U) || mhz == 2484U;
 }
-
-/* LO plan: the VCO does not reach below ~2130-2180 MHz, so below 2210 MHz the 5/6 divider is always better. */
-#define LO_DIVIDER_BELOW_MHZ 2210U
 
 bool esp_sdr_lo_divided(void)
 {
@@ -123,27 +121,8 @@ int esp_sdr_pll_fast_restore(uint32_t mhz)
 	return 0;
 }
 
-/* PLL setting for want_hz in whole kHz above base_khz, and the exact one in Hz. The crystal error scales every
- * frequency: asking for f / (1 + ppb) gives f. */
-int32_t esp_sdr_pll_khz(uint64_t want_hz, uint32_t base_khz, int64_t *exact_hz)
-{
-	int64_t want = (int64_t)want_hz;
-	int64_t num = want * esp_sdr_corr_ppb;
-	int64_t den = 1000000000LL + esp_sdr_corr_ppb;
-	int64_t exact = want - (num + (num < 0 ? -den / 2 : den / 2)) / den;
-	int64_t rest = exact - (int64_t)base_khz * 1000;
-
-	*exact_hz = exact;
-	return (int32_t)((rest + (rest < 0 ? -500 : 500)) / 1000);
-}
-
 /* Where the last tuning left the LO (Hz at the RF); read without the lock. */
 static int32_t lo_residual_hz;
-
-void esp_sdr_tuned(int64_t pll_err_hz, bool divided)
-{
-	lo_residual_hz = (int32_t)(divided ? pll_err_hz * 5 / 6 : pll_err_hz);
-}
 
 int32_t esp_sdr_get_lo_residual_hz(void)
 {
@@ -152,27 +131,20 @@ int32_t esp_sdr_get_lo_residual_hz(void)
 
 int32_t esp_sdr_lo_residual_at_hz(uint32_t mhz)
 {
-	const bool divided = mhz < LO_DIVIDER_BELOW_MHZ;
-	const uint32_t pll_khz = mhz * (divided ? 1200U : 1000U);
-	int64_t exact;
-	const int32_t khz = esp_sdr_pll_khz((uint64_t)pll_khz * 1000U, pll_khz, &exact);
-	const int64_t err = (int64_t)pll_khz * 1000 + (int64_t)khz * 1000 - exact; /* as esp_sdr_tune / esp_sdr_tuned */
-	return (int32_t)(divided ? err * 5 / 6 : err);
+	uint32_t pll_khz;
+	int32_t khz;
+
+	return esp_sdr_pll_plan(mhz, 0, esp_sdr_corr_ppb, &pll_khz, &khz);
 }
 
 void esp_sdr_tune(void)
 {
-	bool divided = esp_sdr_lo_divided();
-	uint32_t pll_khz = esp_sdr_freq_mhz * (divided ? 1200U : 1000U);
-	uint64_t want = (uint64_t)pll_khz * 1000U +
-			(int64_t)esp_sdr_fofs_khz * (divided ? 1200 : 1000);
-	int64_t exact;
-	int32_t khz = esp_sdr_pll_khz(want, pll_khz, &exact);
+	uint32_t pll_khz;
+	int32_t khz;
 
-	rx_lo_plan_t plan = {pll_khz / 1000U, (int)(pll_khz % 1000U) + khz, divided};
+	lo_residual_hz = esp_sdr_pll_plan(esp_sdr_freq_mhz, esp_sdr_fofs_khz, esp_sdr_corr_ppb, &pll_khz, &khz);
+	rx_lo_plan_t plan = {pll_khz / 1000U, (int)(pll_khz % 1000U) + khz, esp_sdr_lo_divided()};
 	bool channel = khz == 0 && esp_sdr_fofs_khz == 0 && is_channel(esp_sdr_freq_mhz);
-
-	esp_sdr_tuned((int64_t)pll_khz * 1000 + (int64_t)khz * 1000 - exact, divided);
 
 	regi2c_enter_critical();
 	rx_lo_select(false);

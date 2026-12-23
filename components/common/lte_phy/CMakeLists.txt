@@ -1,6 +1,6 @@
 # lte_phy: the LTE PHY of the UE (DL decoders, PUSCH/PUCCH encoders, the worker on the other core):
 # ported srsRAN code (its headers in third_party/srsran) and two esp-dsp FFT kernels (third_party/esp-dsp).
-set(tp ${CMAKE_CURRENT_LIST_DIR}/../../third_party)
+set(tp ${CMAKE_CURRENT_LIST_DIR}/../../../third_party)
 set(dsp ${tp}/esp-dsp/modules)
 
 # Speed: the image builds at -Os; these hot paths at -O2, the deadline-critical ones at -O3.
@@ -9,25 +9,17 @@ set(o2 crc sequence cbsegm tc_interl_lte rm_turbo ra modem_table
 set(o3 turbodecoder_gen msg3_real_encode dl_rar pie_ref ul_precode)
 set(os lte_tables mac_pdu system_info vecstub turbodecoder prach_stage
        phy_worker)
-# dl_crnti.c is part of dl_rar.c (#include). cell_regs: the REG tables at run time (CONFIG_LTE_PHY_ANY_CELL only).
-if(CONFIG_LTE_PHY_ANY_CELL)
-  list(APPEND os cell_regs)
-endif()
+# dl_crnti.c is part of dl_rar.c (#include). cell_regs: the cell's REG tables, made at run time.
+list(APPEND os cell_regs)
 set(c_srcs)
 foreach(f ${o2} ${o3} ${os})
   list(APPEND c_srcs "${f}.c")
 endforeach()
-# The cell's REG tables (pdcch_regs.h): those of CONFIG_LTE_CELL_DIR (a lab build's private/lab_cell) first, else
-# the example cell's here (a table of another PCI fails a static assert).
-set(cell)
-if(CONFIG_LTE_CELL_DIR)
-  set(cell "${CMAKE_CURRENT_LIST_DIR}/../../${CONFIG_LTE_CELL_DIR}")
-endif()
 set(dsp_srcs "${dsp}/fft/float/dsps_fft4r_fc32_aes3_.S" "${dsp}/fft/fixed/dsps_fft2r_sc16_aes3.S")
 
 idf_component_register(SRCS ${c_srcs} "rotate_iq_words.S" "pie_pack.S" "pie_rotate.S" ${dsp_srcs}
                        INCLUDE_DIRS "include"
-                       PRIV_INCLUDE_DIRS ${cell} "." "${tp}/srsran/include"
+                       PRIV_INCLUDE_DIRS "." "${tp}/srsran/include"
                        REQUIRES esp_sdr sdr_os)
 
 # The ported code casts between pointer types.

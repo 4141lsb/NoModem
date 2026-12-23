@@ -2,7 +2,7 @@
 /*
  * The LTE link as a network interface, used like Wi-Fi (guide and limits: docs/sockets.md): lte_netif_create,
  * lte_netif_set_sim, lte_netif_start, wait for IP_EVENT_PPP_GOT_IP, then plain sockets. Add
- * components/lte_netif/sdkconfig.lte to SDKCONFIG_DEFAULTS.
+ * components/modem/lte_netif/sdkconfig.lte to SDKCONFIG_DEFAULTS.
  */
 #ifndef LTE_NETIF_H_
 #define LTE_NETIF_H_
@@ -48,8 +48,8 @@ struct lte_event_connected {
 };
 
 struct lte_event_disconnected {
-	lte_ue_err_t reason;	/* LTE_UE_OK: a link that had an address ended (its time or its 20 packets were used
-				 * up, the tower was lost, or stop was asked). LTE_UE_ERR_NO_ANSWER with had_ip: the
+	lte_ue_err_t reason;	/* LTE_UE_OK: a link that had an address ended (the tower was lost or stop was
+				 * asked). LTE_UE_ERR_NO_ANSWER with had_ip: the
 				 * link had an address but brought nothing down, and the library gave it up (the
 				 * settings' dead_link_s). Any other value: the sign-in failed, and
 				 * lte_ue_err_text(reason) says why in a short sentence (LTE_UE_ERR_LINK_LOST also

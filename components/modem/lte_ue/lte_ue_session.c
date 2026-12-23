@@ -114,12 +114,11 @@ static void rach_catch_open(const struct rach_setup_uplink *setup, bool resume)
 	pin.until = (uint16_t)(now + catch_ms);
 }
 
-/* A send loop from its seed grant, at most budget subframes, counted in scratch_run. A re-access grant with a
+/* A send loop from its seed grant, at most budget subframes. A re-access grant with a
  * window owed: the seed row only. */
 static void rach_send_loop(struct lte_ue *ue, struct rach_setup_uplink *setup, struct rach_dl_state *dl,
 			   struct esp_sdr_ul_grant grant, unsigned seed, unsigned budget)
 {
-	setup->run = &dl->scratch_run;
 	setup->catch_cut = pin.cut;
 	pin.cut = false;
 	rach_send_more(ue, setup, grant, seed, setup->catch_cut ? seed : seed + budget);
@@ -133,20 +132,6 @@ static unsigned rach_catch_step(unsigned delta)
 		if ((uint16_t)(delta - pin.seen[t & 7U]) > (uint16_t)(delta - pin.seen[best & 7U])) best = t;
 	}
 	return best;
-}
-
-static unsigned rach_session_mark(const struct rach_setup_uplink *setup)
-{
-	return rach_after_msg4(setup->msg4_cycle) - session.knock_ms;
-}
-
-static void rach_session_add(struct lte_ue *ue, const struct rach_setup_uplink *setup, enum session_ms what, unsigned mark)
-{
-	const int ms = (int)(rach_after_msg4(setup->msg4_cycle) - session.knock_ms - mark);
-	/* The longest STATUS send sets the knock release margin (rach_knock_hole). */
-	if (what == ms_status) ue->g1.send_max = (uint16_t)MIN(MAX((unsigned)MAX(ms, 0), ue->g1.send_max), UINT16_MAX);
-	if (what != ms_knock) rach_catch_open(setup, false);
-	else if (rach_session_on(ue)) session.knock_ms = (uint16_t)MIN(session.knock_ms + (unsigned)MAX(ms, 0), UINT16_MAX);
 }
 
 /* Hold mode: SR and CQI follow the Reconfiguration's physicalConfigDedicated; after an SR without a seed
@@ -207,18 +192,6 @@ static void rach_session_status(struct s3_lte_srb1_tx *tx, bool resume)
 	else tx->control_last = true;
 }
 
-bool rach_answered(struct lte_ue *ue)
-{
-	const struct s3_lte_up *up = s3_softsim_udp();
-	return up->state == S3_LTE_UP_ANSWERED && up->query + 1U >= session_queries();
-}
-
-/* The knock's window: 0 for one query; a session's end once it runs, else the listen window. */
-static unsigned rach_knock_window(struct lte_ue *ue)
-{
-	return rach_session_end(ue, S3_LTE_WINDOW_MAX);
-}
-
 /* The current query fully sent: start the knock's answer timer and the session record. */
 static void rach_query_done(const struct rach_setup_uplink *setup, struct rach_dl_state *dl,
 			    const struct s3_lte_srb1_tx *tx)
@@ -258,7 +231,7 @@ static void rach_ac_status(struct lte_ue *ue, const struct s3_lte_srb1_rx_result
 {
 	if (ue->attach_gate.state != ac_wait && ue->attach_gate.state != ac_capped && ue->attach_gate.state != ac_lost) return;
 	ue->attach_gate.heard += ue->attach_gate.heard < UINT8_MAX;
-	if (r->nacks || r->sn < 0 || (((unsigned)r->sn - ue->attach_gate.end) & 1023U) >= 512U) return;
+	if (r->status.nacks || (((unsigned)r->status.ack_sn - ue->attach_gate.end) & 1023U) >= 512U) return;
 	ue->attach_gate.state = ue->attach_gate.state == ac_wait ? ac_acked : ac_late;
 }
 
@@ -285,8 +258,7 @@ static SDR_NOINLINE int rach_knock_seed(struct lte_ue *ue, struct rach_setup_upl
 	return found ? (int)(*seed - msg3) : -1;
 }
 
-/* A held link may knock up to hold_knock_stops times (the eNodeB drops our uplink ~1.92 s after each RACH);
- * extra stops share the record array's last slot. */
+/* A held link may knock up to hold_knock_stops times (the eNodeB drops our uplink ~1.92 s after each RACH) */
 enum { hold_knock_stops = 16 };
 static unsigned knock_stops(const struct lte_ue *ue)
 {
@@ -294,9 +266,10 @@ static unsigned knock_stops(const struct lte_ue *ue)
 	return n < hold_knock_stops ? MIN(n, S3_LTE_KNOCK_SESSION_STOPS - 1U) : n;
 }
 
-static unsigned knock_slot(const struct lte_ue *ue)
+/* The timer started with the PUSCH at pusch; its own command is not answered. */
+static struct s3_lte_ta ta_start(unsigned pusch, unsigned deadline)
 {
-	return MIN(ue->knock.stops, S3_LTE_KNOCK_SESSION_STOPS) - 1U;
+	return (struct s3_lte_ta){.ref = pusch + 3U, .row_at = pusch + 3U + S3_LTE_TA_SPAN, .deadline = deadline};
 }
 
 /* One knock stop: a seed search (a grant means the eNodeB is alive), else up to dl_cfg.knock tries of
@@ -304,20 +277,20 @@ static unsigned knock_slot(const struct lte_ue *ue)
  * re-anchored, HARQ flushed with un-ACKed RLC data re-offered, the RAR's TA applied. Radio state needs no
  * restore. Returns true with grant and seed for the caller's pending send. */
 static SDR_NOINLINE bool rach_knock_stop_run(struct lte_ue *ue, struct rach_setup_uplink *setup,
-					   struct rach_dl_state *dl, enum knock_by by, unsigned live_from,
+					   struct rach_dl_state *dl, unsigned live_from,
 					   struct esp_sdr_ul_grant *grant, unsigned *seed)
 {
 	ue->knock.stops++;
-	__typeof__(ue->knock.stop[0]) *st = &ue->knock.stop[knock_slot(ue)];
+	unsigned tries = 0;
+	ue->knock.failed = true;
 	struct s3_lte_up *up = s3_softsim_udp();
 	/* A send site may hold the DRB's transmitter in setup->tx. */
 	const bool swapped = setup->tx.lcid != 0;
 	uint8_t bsr;
-	*st = (__typeof__(*st)){0};
 	(void)s3_lte_srb1_pending(&setup->tx, &bsr);	/* the knocking site's BSR, for the marker */
 	dl->noseed_run = 0;
 	if (rach_find_setup_seed(ue, setup, live_from, live_from + knock_seed_ms, grant, seed)) {
-		st->live = 1;
+		ue->knock.failed = false;
 		return true;
 	}
 	struct rach_options *options = ue->knock.options;
@@ -331,15 +304,15 @@ static SDR_NOINLINE bool rach_knock_stop_run(struct lte_ue *ue, struct rach_setu
 	ue->knock.trying = true;
 	int got = -1;
 	unsigned msg3 = 0, first_msg3 = 0;
-	while (got < 0 && st->tries < knock_tries()) {
+	while (got < 0 && tries < knock_tries) {
 		const unsigned begin = rach_after_msg4(setup->msg4_cycle);
 		/* No try starts past the session end (keeps the stop inside the 32-bit cycle span). */
-		if (st->tries && rach_session_on(ue) && begin >= s3_lte_session_end(&session.s)) break;
-		/* Try 1 of a session's stop syncs by one capture; a pre-bearer knock runs the full sync. */
-		ue->knock.fast = by != knock_by_pre && rach_session_on(ue) && !st->tries;
+		if (tries && rach_session_on(ue) && begin >= s3_lte_session_end(&session.s)) break;
+		/* Try 1 of a session's stop syncs by one capture. */
+		ue->knock.fast = rach_session_on(ue) && !tries;
 		ue->knock.base = setup->msg4_cycle;
 		ue->knock.base_subframe = (uint8_t)(setup->msg4_subframe % 10U);
-		st->tries++;
+		tries++;
 		ue->knock.fired = false;
 		(void)rach_run(ue, options);
 		got = ue->knock.fired ? rach_knock_seed(ue, setup, grant, seed) : -1;
@@ -351,13 +324,13 @@ static SDR_NOINLINE bool rach_knock_stop_run(struct lte_ue *ue, struct rach_setu
 	ue->knock.trying = ue->knock.fast = false;
 	memcpy(options->ccch, request, sizeof(request));
 	if (got < 0) return false;
-	st->resumed = 1;
+	ue->knock.failed = false;
 	s3_lte_srb1_knocked(&setup->tx);
 	s3_softsim_udp_knocked();	/* the other transmitter, swapped or not */
 	struct s3_lte_srb1_tx *const drb_tx = swapped ? &setup->tx : &up->tx;
 	if (rach_session_on(ue) && !(swapped && setup->status_only)) rach_session_status(drb_tx, true);
 	/* The eNodeB resends its pending SRB1 PDU every 46 ms after the revival: our SRB1 STATUS goes first. */
-	if (by == knock_by_sr && !swapped && (dl->rx.rlc.vr_r || dl->rx.rlc.vr_h)) {
+	if (!swapped && (dl->rx.rlc.vr_r || dl->rx.rlc.vr_h)) {
 		uint8_t pdu[S3_LTE_SRB1_CONTROL_BYTES];
 		const int n = s3_lte_rlc_am_status(&dl->rx.rlc, pdu, sizeof(pdu));
 		if (n > 0) (void)s3_lte_srb1_control(&setup->tx, pdu, (size_t)n);
@@ -366,18 +339,16 @@ static SDR_NOINLINE bool rach_knock_stop_run(struct lte_ue *ue, struct rach_setu
 	ue->knock.rar_copy.timing_advance = ue->knock.ta;
 	setup->rar = &ue->knock.rar_copy;
 	/* The TA timer restarts at the first Msg3 the eNodeB may have heard (early is the safe side). */
-	if (setup->ta_on) s3_lte_ta_knocked(&setup->ta, (uint16_t)first_msg3);
+	if (setup->ta_on) setup->ta = ta_start(msg3, first_msg3 + S3_LTE_TA_TIMER);
 	ue->knock.owed = true;
 	return true;
 }
 
 static bool rach_knock_stop(struct lte_ue *ue, struct rach_setup_uplink *setup,
-			    struct rach_dl_state *dl, enum knock_by by, unsigned live_from,
+			    struct rach_dl_state *dl, unsigned live_from,
 			    struct esp_sdr_ul_grant *grant, unsigned *seed)
 {
-	const unsigned mark = rach_session_mark(setup);
-	const bool resumed = rach_knock_stop_run(ue, setup, dl, by, live_from, grant, seed);
-	rach_session_add(ue, setup, ms_knock, mark);
+	const bool resumed = rach_knock_stop_run(ue, setup, dl, live_from, grant, seed);
 	if (resumed) rach_catch_open(setup, true);
 	return resumed;
 }
@@ -385,14 +356,13 @@ static bool rach_knock_stop(struct lte_ue *ue, struct rach_setup_uplink *setup,
 /* A knock stop can still come. */
 static bool rach_knock_left(struct lte_ue *ue, const struct rach_setup_uplink *setup)
 {
-	return s3_lte_knock_left(knock_stops(ue), rach_after_msg4(setup->msg4_cycle), rach_knock_window(ue));
+	return s3_lte_knock_left(knock_stops(ue), rach_after_msg4(setup->msg4_cycle), rach_session_end(ue, S3_LTE_WINDOW_MAX));
 }
 
 /* The hole wait applies only before the TA deadline less one full send. */
-static bool rach_knock_hole(struct lte_ue *ue, const struct rach_setup_uplink *setup, const struct rach_dl_state *dl, unsigned now)
+static bool rach_knock_hole(struct lte_ue *ue, const struct rach_setup_uplink *setup, unsigned now)
 {
-	return s3_lte_up_knock_held(s3_softsim_udp(), now, ue->g1.hole_at, setup->ta_on ? setup->ta.deadline :
-				    dl->ta_deadline, ue->g1.send_max);
+	return s3_lte_up_knock_held(s3_softsim_udp(), now, ue->g1.hole_at, setup->ta.deadline, ue->g1.send_max);
 }
 
 /* An SR of a send site brought no seed grant. 0: no knock due or gated; 1: seed grant (grant, seed) for the
@@ -402,12 +372,12 @@ static int rach_knock_miss(struct lte_ue *ue, struct rach_setup_uplink *setup,
 {
 	if (dl->noseed_run < UINT8_MAX && ++dl->noseed_run == 2 && dl->noseed2 < UINT8_MAX) dl->noseed2++;
 	const unsigned now = rach_after_msg4(setup->msg4_cycle);
-	if (!s3_lte_knock_due(knock_stops(ue), s3_softsim_bearer() != NULL,
-						 rach_answered(ue), dl->noseed_run, 0, now, rach_knock_window(ue))) {
+	if (!s3_lte_knock_due(knock_stops(ue), s3_softsim_bearer() != NULL, dl->noseed_run, now,
+			      rach_session_end(ue, S3_LTE_WINDOW_MAX))) {
 		return 0;
 	}
-	if (rach_knock_hole(ue, setup, dl, now)) return 0;
-	if (rach_knock_stop(ue, setup, dl, knock_by_sr, now + 2U, grant, seed)) {
+	if (rach_knock_hole(ue, setup, now)) return 0;
+	if (rach_knock_stop(ue, setup, dl, now + 2U, grant, seed)) {
 		if (pin.until) {	/* The seed row first, the window at the loop's end */
 			pin.until = 0;
 			pin.cut = pin.after = true;
@@ -436,15 +406,18 @@ static SDR_NOINLINE void rach_dl_status(struct lte_ue *ue, struct rach_setup_upl
 static void rach_dl_udp(struct lte_ue *ue, struct rach_setup_uplink *setup,
 			struct rach_dl_state *dl, const uint8_t *msg4, size_t length);
 
-/* rach_dl_status with the session's time record; drb: on the DRB's transmitter, swapped in for the send. */
+/* rach_dl_status, then the catch window; drb: on the DRB's transmitter, swapped in for the send. */
 static void rach_status_send(struct lte_ue *ue, struct rach_setup_uplink *setup, struct rach_dl_state *dl,
 			     const uint8_t *msg4, size_t length, bool drb)
 {
-	const unsigned mark = rach_session_mark(setup);
+	const unsigned from = rach_after_msg4(setup->msg4_cycle), stops = ue->knock.stops;
 	if (drb) s3_softsim_udp_swap(&setup->tx);
 	rach_dl_status(ue, setup, dl, msg4, length, drb);
 	if (drb) s3_softsim_udp_swap(&setup->tx);
-	rach_session_add(ue, setup, ms_status, mark);
+	/* The longest one without a knock sets the knock release margin (rach_knock_hole). */
+	const unsigned ms = rach_after_msg4(setup->msg4_cycle) - from;
+	if (ue->knock.stops == stops && ms < 10000U) ue->g1.send_max = (uint16_t)MAX(ms, ue->g1.send_max);
+	rach_catch_open(setup, false);
 }
 
 /* The AM entity owes a STATUS no NAS reply will carry; a gap younger than t-Reordering waits for HARQ copies.
@@ -470,9 +443,7 @@ static bool rach_dl_status_due(struct lte_ue *ue, const struct rach_dl_state *dl
 		return false;
 	}
 	if (dl->rx.pdus && !(drb && s3_lte_up_hold(s3_softsim_udp(), delta, rach_next_query(ue)))) return false;
-	const unsigned spare = session.status.delta;
-	const unsigned last = MAX(dl->status_count ? dl->status_tx[dl->status_count - 1].delta : 0U, spare);
-	return (dl->status_count == 0 && !spare) || delta >= last + (unsigned)setup_status_ms;
+	return !dl->status_at || delta >= dl->status_at + (unsigned)setup_status_ms;
 }
 
 /* Aim the next slots captures at the eNodeB's HARQ grid of the DRB loop seeded at seed. */
@@ -502,7 +473,7 @@ static SDR_NOINLINE void rach_dl_resend(struct lte_ue *ue, struct rach_setup_upl
 		if (sr < 0) break;
 		struct esp_sdr_ul_grant grant;
 		unsigned first;
-		if (!rach_find_setup_seed(ue, setup, (unsigned)sr + 2U, (unsigned)sr + 42U, &grant, &first)) {
+		if (!rach_find_sr_seed(ue, setup, (unsigned)sr, &grant, &first)) {
 			const int knocked = rach_knock_miss(ue, setup, dl, &grant, &first);
 			if (knocked < 0) break;
 			if (knocked == 0) continue;
@@ -516,7 +487,7 @@ static SDR_NOINLINE void rach_dl_resend(struct lte_ue *ue, struct rach_setup_upl
 	rach_query_done(setup, dl, tx);
 	s3_lte_srb1_resend_arm(tx, false);
 	s3_softsim_udp_swap(tx);
-	s3_softsim_udp_resend_done(sr, seed);
+	s3_softsim_udp_resend_done();
 	rach_dl_aim(dl, seed, dl->polled ? dl_aim_query : dl_aim_status);
 	dl->polled = 0;
 }
@@ -544,27 +515,6 @@ static SDR_NOINLINE bool rach_knock_owed(struct lte_ue *ue, struct rach_setup_up
 	return true;
 }
 
-/* The answer timer: no answer S3_LTE_KNOCK_ANSWER_MS after the query: one knock stop (a live check by SR
- * first). True when the stop ran. */
-static SDR_NOINLINE bool rach_knock_timer(struct lte_ue *ue, struct rach_setup_uplink *setup,
-					struct rach_dl_state *dl, const uint8_t *msg4, size_t length)
-{
-	if (!dl->query_sent || ue->knock.answer_at == UINT16_MAX) return false;
-	const unsigned now = rach_after_msg4(setup->msg4_cycle);
-	if (!s3_softsim_udp()->watch) (void)s3_lte_up_watch(s3_softsim_udp(), now);
-	if (s3_softsim_udp()->query + 1U < session_queries()) return false;
-	if (!ue->knock.answer_at) ue->knock.answer_at = (uint16_t)(now + S3_LTE_KNOCK_ANSWER_MS);
-	if (!s3_lte_knock_due(knock_stops(ue), s3_softsim_bearer() != NULL, rach_answered(ue), 0,
-			      ue->knock.answer_at, now, rach_knock_window(ue)) || rach_knock_hole(ue, setup, dl, now)) return false;
-	ue->knock.answer_at = UINT16_MAX;
-	struct esp_sdr_ul_grant grant;
-	unsigned seed;
-	const int sr = rach_sr(ue, setup, msg4, length);
-	(void)rach_knock_stop(ue, setup, dl, knock_by_timer, sr >= 0 ? (unsigned)sr + 2U : now + 2U, &grant, &seed);
-	if (ue->knock.stop[knock_slot(ue)].live) ue->knock.answer_at = (uint16_t)(now + S3_LTE_KNOCK_ANSWER_MS);
-	return true;
-}
-
 /* Before the bearer: resend the last SRB1 reply when bytes lack a PHICH ACK setup_retry_listen_ms after its
  * last send (at most setup_retry_listens times per attempt). */
 static bool rach_retry_listen(struct lte_ue *ue, const struct rach_setup_uplink *setup, struct rach_dl_state *dl)
@@ -583,7 +533,7 @@ static void rach_repair(struct lte_ue *ue, struct rach_setup_uplink *setup, stru
 	struct s3_lte_srb1_tx *tx = &setup->tx;
 	struct dl_tx_event *ev = rach_srb1_event(dl);
 	if (!ev || tx->retx != &ue->srb1_retx) return;
-	const unsigned bytes = s3_lte_srb1_requeue(tx, rach_after_msg4(setup->msg4_cycle), 1U);
+	const unsigned bytes = s3_lte_srb1_requeue(tx, 1U);
 	if (!bytes && !ue->srb1_retx.queued) return;
 	s3_lte_srb1_drop_acked(tx);	/* a requeued block goes once, as the resend */
 	s3_lte_srb1_resend_arm(tx, true);
@@ -598,12 +548,11 @@ static SDR_NOINLINE bool rach_ac_poll(struct lte_ue *ue, struct rach_setup_uplin
 	struct s3_lte_srb1_tx *tx = &setup->tx;
 	struct s3_lte_rlc_retx *r = &ue->srb1_retx;
 	struct dl_tx_event *ev = rach_srb1_event(dl);
-	const unsigned k = (ue->attach_gate.end - 1U - r->first_sn) & 1023U, now = rach_after_msg4(setup->msg4_cycle);
+	const unsigned k = (ue->attach_gate.end - 1U - r->first_sn) & 1023U;
 	if (!ev || tx->retx != r || k >= r->pdus || tx->submitted < tx->length) return false;
 	ue->attach_gate.polls += ue->attach_gate.polls < UINT8_MAX;
-	(void)s3_lte_srb1_requeue(tx, now, 1U);
-	(void)s3_lte_rlc_retx_queue(r, (r->first_sn + k) & 1023U, k, 0, (unsigned)(r->start[k + 1] - r->start[k]), now,
-				    true);
+	(void)s3_lte_srb1_requeue(tx, 1U);
+	(void)s3_lte_rlc_retx_queue(r, (r->first_sn + k) & 1023U, k, 0, (unsigned)(r->start[k + 1] - r->start[k]), true);
 	s3_lte_srb1_drop_acked(tx);
 	s3_lte_srb1_resend_arm(tx, true);
 	rach_dl_send(ue, setup, dl, msg4, length, ev);
@@ -638,7 +587,7 @@ static SDR_NOINLINE bool rach_abort_check(struct lte_ue *ue, struct rach_setup_u
 {
 	if (s3_softsim_bearer()) return false;
 	const unsigned now = rach_after_msg4(setup->msg4_cycle);
-	const unsigned d = setup->ta_on ? setup->ta.deadline : dl->ta_deadline;
+	const unsigned d = setup->ta.deadline;
 	if (!d || d == ue->attempt.checked) return false;
 	if (now < d + abort_after_ms) return false;
 	if (ue->attempt.alive >= d || setup->last_grant >= d || setup->last_tx >= d) return false;
@@ -652,6 +601,30 @@ static SDR_NOINLINE bool rach_abort_check(struct lte_ue *ue, struct rach_setup_u
 	return true;
 }
 
+/* A link lasts as long as the eNodeB keeps it, its times are 16-bit ms after Msg4 (some int16_t): past link_ms_max
+ * the origin moves on by link_ms_back, whole hyperframes, so every subframe, HARQ and SFN residue stays. The times
+ * that still count move with it, the others become 0, none. An eNodeB heard since then gets all its knocks again. */
+enum { link_ms_max = 25000, link_ms_back = 10240 };
+static void rach_time_back(struct lte_ue *ue, struct rach_setup_uplink *setup, struct rach_dl_state *dl)
+{
+	struct s3_lte_up *up = s3_softsim_udp();
+	uint32_t *const ta[] = {&setup->ta.ref, &setup->ta.seen_at, &setup->ta.fired_at, &setup->ta.row_at, &setup->ta.deadline};
+	for (unsigned i = 0; i < ARRAY_SIZE(ta); i++) {
+		*ta[i] = !setup->ta_on ? 0 : *ta[i] > link_ms_back ? *ta[i] - link_ms_back : *ta[i] != 0;
+	}
+	uint16_t *const at[] = {&session.s.t0, &session.s.due, &session.s.reply_to, &up->query_end};
+	for (unsigned i = 0; i < ARRAY_SIZE(at); i++) *at[i] = *at[i] > link_ms_back ? *at[i] - link_ms_back : *at[i] != 0;
+	memset(&pin, 0, sizeof(pin));
+	memset(session.copy, 0, sizeof(session.copy));
+	setup->last_tx = setup->last_grant = session.listen_to = ue->g1.hole_at = 0;
+	dl->gap_since = dl->status_at = dl->status_count = dl->aim_left = 0;
+	ue->srb1_retx.status_at = ue->srb1_retx.poll_at = up->retx.status_at = up->retx.poll_at = 0;
+	up->rx.expect_at = up->rx.poll_at = up->rx.nack_at = up->rx.open_at = 0;
+	if (ue->attempt.alive > link_ms_back) ue->knock.stops = 0;
+	ue->attempt.alive = 0;
+	setup->msg4_cycle += (uint64_t)link_ms_back * cycles_per_subframe;
+}
+
 static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_uplink *setup,
 				      struct rach_dl_state *dl, unsigned end, bool stop_on_nas,
 				      const uint8_t *msg4, size_t length)
@@ -659,6 +632,12 @@ static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_upl
 	unsigned retry = 0, last_capture = 0;
 	struct s3_lte_up *up = s3_softsim_udp();
 	for (;;) {
+		/* A packet lost to RLC for good, or the knocks used up: only a new link repairs that. */
+		if (up->holes || ue->knock.stops >= hold_knock_stops) break;
+		if (rach_session_on(ue) && rach_after_msg4(setup->msg4_cycle) > link_ms_max) {
+			rach_time_back(ue, setup, dl);
+			retry = last_capture = 0;
+		}
 		const bool wait = rach_session_on(ue) &&
 				  s3_lte_up_hold(up, rach_after_msg4(setup->msg4_cycle), rach_next_query(ue));
 		const bool pinned = rach_quiet(rach_after_msg4(setup->msg4_cycle));	/* No send of ours */
@@ -667,26 +646,24 @@ static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_upl
 		if (!pinned && ((rach_session_on(ue) && session.srb1_owed && !wait) ||
 					 (ue->g1.srb1_owed && !hole_now && ue->srb1_retx.queued))) {
 			session.srb1_owed = ue->g1.srb1_owed = false;
-			const unsigned mark = rach_session_mark(setup);
 			s3_lte_srb1_resend_arm(&setup->tx, true);
 			rach_dl_send(ue, setup, dl, msg4, length, rach_srb1_event(dl));
 			s3_lte_srb1_resend_arm(&setup->tx, false);
-			rach_session_add(ue, setup, ms_resend, mark);
+			rach_catch_open(setup, false);
 			continue;
 		}
 		if (!pinned && ue->knock.owed && !wait &&
-		    !rach_knock_hole(ue, setup, dl, rach_after_msg4(setup->msg4_cycle))) {
+		    !rach_knock_hole(ue, setup, rach_after_msg4(setup->msg4_cycle))) {
 			ue->knock.owed = false;
-			const unsigned mark = rach_session_mark(setup);
 			const bool sent = rach_knock_owed(ue, setup, dl, msg4, length);
-			rach_session_add(ue, setup, ms_resend, mark);
+			rach_catch_open(setup, false);
 			if (sent) continue;
 		}
 		if (rach_retry_listen(ue, setup, dl)) {
 			rach_dl_send(ue, setup, dl, msg4, length, rach_srb1_event(dl));
 			continue;
 		}
-		if (!pinned && rach_knock_timer(ue, setup, dl, msg4, length)) continue;
+		if (dl->query_sent && !up->watch) (void)s3_lte_up_watch(up, rach_after_msg4(setup->msg4_cycle));
 		if (rach_abort_check(ue, setup, dl, msg4, length)) return false;
 		int64_t ahead = (int64_t)sdr_cycles64() - (int64_t)setup->msg4_cycle +
 				(dl_capture_lead_us + dl_capture_ahead_us) * cycles_per_us;
@@ -700,7 +677,8 @@ static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_upl
 		 * 5-copy train). */
 		const bool on = rach_session_on(ue);
 		bool quiet = false;	/* A pinned look or a look of the window */
-		if (retry >= delta) delta = retry;
+		if (ue->raster.left) delta = (delta + 9U) / 10U * 10U;	/* Msg4's subframe */
+		else if (retry >= delta) delta = retry;
 		else if (rach_pinned(delta)) delta = (unsigned)pin.base + pin_ms[--pin.left], quiet = true;
 		else if (hole) delta = s3_lte_listen_next(delta, &ue->g1.covered);	/* Every HARQ phase */
 		else if (ue->attach_gate.state == ac_wait) {	/* enum ac_gate: the STATUS train's two phases by turns */
@@ -726,32 +704,27 @@ static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_upl
 		    (delta >= dl->udp_at || (!hold_poll && srb1->submitted == srb1->length &&
 					     srb1->acknowledged + s3_lte_srb1_owed_bytes(srb1) >= srb1->length))) {
 			dl->udp_at = 0;
-			const unsigned mark = rach_session_mark(setup);
 			if (ue->attach_gate.state != ac_acked) rach_repair(ue, setup, dl, msg4, length);
 			rach_dl_udp(ue, setup, dl, msg4, length);
-			rach_session_add(ue, setup, ms_query, mark);
+			rach_catch_open(setup, false);
 			continue;
 		}
 		const bool resend = s3_softsim_udp_resend_due();
 		if (resend && !hole && !pinned) {
-			const unsigned mark = rach_session_mark(setup);
 			rach_dl_resend(ue, setup, dl, msg4, length);
-			rach_session_add(ue, setup, ms_resend, mark);
+			rach_catch_open(setup, false);
 			continue;
 		}
-		/* The next query once the previous one is sent and answered, or S3_LTE_SESSION_REPLY_MS after it. An RLC hole
-		 * ends the queries. */
+		/* The next query once the previous one is sent and answered, or S3_LTE_SESSION_REPLY_MS after it. */
 		if (!pinned && session.s.due && delta >= session.s.due) {
 			const struct s3_lte_srb1_tx *q = &up->tx;
-			const enum s3_lte_session_do act = up->holes ? S3_LTE_SESSION_WAIT :
+			const enum s3_lte_session_do act =
 				s3_lte_session_next(&session.s, delta, q->submitted >= q->length ? S3_LTE_PREV_SENT :
 						    q->submitted ? S3_LTE_PREV_PART : S3_LTE_PREV_NONE,
 						    up->state == S3_LTE_UP_ANSWERED && !session.tail_nacked);
-			if (up->holes) session.s.due = 0;
 			if (act == S3_LTE_SESSION_QUERY || (act == S3_LTE_SESSION_FINISH && delta >= session.listen_to)) {
-				const unsigned mark = rach_session_mark(setup);
 				rach_session_query(ue, setup, dl, msg4, length, act == S3_LTE_SESSION_QUERY);
-				rach_session_add(ue, setup, ms_query, mark);
+				rach_catch_open(setup, false);
 				continue;
 			}
 		}
@@ -796,6 +769,7 @@ static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_upl
 			setup->msg4_cycle += step;
 		}
 		unsigned sf = (setup->msg4_subframe + delta) % 10U;
+		if (locked && ue->raster.left) rach_track_cfo(ue, &burst, start, sf);
 		struct esp_sdr_dl_assignment info;
 		if (on) {
 			session.copy_at = (uint16_t)delta;
@@ -810,7 +784,7 @@ static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_upl
 		if (len == -EALREADY) continue;	/* a HARQ copy of a block already decoded */
 		if (info.format == 0) continue;	/* no DCI for us (or no control region) */
 		ue->attempt.alive = (uint16_t)MIN(delta, UINT16_MAX);
-		struct s3_lte_srb1_rx_result r = {.sn = -1, .ta = -1};
+		struct s3_lte_srb1_rx_result r = {.ta = -1};
 		int demux = 0;
 		bool piece = false;	/* DRB data decoded in the window */
 		if (len > 0) {
@@ -837,18 +811,15 @@ static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_upl
 			}
 			/* A TA-CE-only block re-phases the predictor. */
 			if (setup->ta_on && demux == 0 && r.ta >= 0 && info.tbs <= 88) {
-				(void)s3_lte_ta_rephase(&setup->ta, (uint16_t)delta);
+				s3_lte_ta_sighted(&setup->ta, delta, true);
 			}
 		} else {
 			retry = delta + 8U;
 		}
-		if (ue->attach_gate.state != ac_none && r.kind == S3_LTE_SRB1_RX_STATUS && r.rlc == 0) rach_ac_status(ue, &r);
+		if (ue->attach_gate.state != ac_none && (r.kind & S3_LTE_SRB1_RX_STATUS)) rach_ac_status(ue, &r);
 		struct s3_lte_srb1_tx *tx = &setup->tx;
-		const bool delivered = r.kind == S3_LTE_SRB1_RX_STATUS && r.rlc == 0 && r.nacks == 0 &&
-				       r.sn == (int)tx->next_sequence && tx->submitted == tx->length &&
-				       tx->confirmed < tx->length && s3_lte_srb1_delivered(tx) == 0;
-		if (!delivered && r.kind == S3_LTE_SRB1_RX_STATUS && r.rlc == 0 && r.nack_sn >= 0 && rach_srb1_event(dl) &&
-		    s3_lte_srb1_nacked(tx, (unsigned)r.nack_sn, delta)) {
+		if ((r.kind & S3_LTE_SRB1_RX_STATUS) && s3_lte_srb1_acked(tx, &r.status, delta) && r.status.nacks &&
+		    rach_srb1_event(dl)) {
 			/* A NACKed SRB1 AMD PDU is resent like the DRB's (rach_dl_resend). */
 			if (hole) {	/* stays owed in the record; sent when the hole wait ends */
 				ue->g1.srb1_owed = true;
@@ -858,11 +829,10 @@ static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_upl
 				session.srb1_owed = true;
 				continue;
 			}
-			const unsigned mark = rach_session_mark(setup);
 			s3_lte_srb1_resend_arm(tx, true);
 			rach_dl_send(ue, setup, dl, msg4, length, rach_srb1_event(dl));
 			s3_lte_srb1_resend_arm(tx, false);
-			rach_session_add(ue, setup, ms_resend, mark);
+			rach_catch_open(setup, false);
 			continue;
 		}
 		if (dl->rx.pdus && !(stop_on_nas && hold)) {
@@ -877,7 +847,7 @@ static SDR_NOINLINE bool rach_dl_listen(struct lte_ue *ue, struct rach_setup_upl
 			pin.lone = true;
 			rach_status_send(ue, setup, dl, msg4, length, true);
 			pin.lone = false;
-		} else if (r.kind == S3_LTE_SRB1_RX_DATA && !hold &&
+		} else if ((r.kind & S3_LTE_SRB1_RX_DATA) && !hold &&
 			   rach_dl_status_due(ue, dl, delta, false)) {
 			rach_status_send(ue, setup, dl, msg4, length, false);
 		} else if (len > 0 && !dl->aim_left && !rach_quiet(delta) && rach_dl_status_due(ue, dl, delta, true)) {
@@ -894,9 +864,12 @@ static SDR_NOINLINE void rach_dl_status(struct lte_ue *ue, struct rach_setup_upl
 				      bool drb)
 {
 	const bool slot = !rach_status_spare(drb);
-	struct dl_status_event *ev = slot ? &dl->status_tx[dl->status_count++] : &session.status;
+	const uint16_t before = dl->status_at;
 	struct s3_lte_srb1_tx *tx = &setup->tx;
-	*ev = (struct dl_status_event){.delta = dl->last_delta, .sr = -1, .seed = -1};
+	bool asked = false;	/* an SR went out */
+	int sent = -1;		/* the send loop's seed */
+	dl->status_count += slot;
+	dl->status_at = dl->last_delta;
 	uint8_t pdu[S3_LTE_SRB1_CONTROL_BYTES];
 	struct s3_lte_rlc_status status;
 	/* DRB: at most a 7-byte grant (3 PRB MCS 0) holds, so a long NACK list is cut; with query bytes owed, one NACK. */
@@ -908,24 +881,21 @@ static SDR_NOINLINE void rach_dl_status(struct lte_ue *ue, struct rach_setup_upl
 	    s3_lte_srb1_control(tx, pdu, (size_t)n) != 0) {
 		return;
 	}
-	ev->result = dl_status_no_sr;
 	/* An ACKed block is done: a new grant whose NDI matches it carries the STATUS (the eNodeB toggles NDI). */
 	s3_lte_srb1_drop_acked(tx);
 	for (unsigned attempt = 0; attempt < 2U; attempt++) {
 		int sr = rach_sr(ue, setup, msg4, length);
-		ev->sr = (int16_t)sr;
 		if (sr < 0) break;
+		asked = true;
 		struct esp_sdr_ul_grant grant;
 		unsigned seed;
-		ev->result = dl_status_no_seed;
-		if (!rach_find_setup_seed(ue, setup, (unsigned)sr + 2U, (unsigned)sr + 42U, &grant, &seed)) {
+		if (!rach_find_sr_seed(ue, setup, (unsigned)sr, &grant, &seed)) {
 			const int knocked = rach_knock_miss(ue, setup, dl, &grant, &seed);
 			if (knocked < 0) break;
 			if (knocked == 0) continue;
 		}
 		dl->noseed_run = 0;
-		ev->seed = (int16_t)seed;
-		ev->result = dl_status_unsent;
+		sent = (int)seed;
 		setup->status_only = true;
 		setup->no_ta_hold = drb && s3_lte_up_watching(s3_softsim_udp());
 		rach_send_loop(ue, setup, dl, grant, seed, setup_reply_grants);
@@ -934,14 +904,10 @@ static SDR_NOINLINE void rach_dl_status(struct lte_ue *ue, struct rach_setup_upl
 		break;
 	}
 	if (drb) rach_query_done(setup, dl, tx);	/* as rach_dl_resend */
-	if (!tx->control_pending && ev->result == dl_status_unsent) {
-		ev->result = dl_status_sent;
-		if (drb) s3_softsim_udp_status_sent(pdu, (size_t)n, (unsigned)ev->seed);
+	if (!tx->control_pending && sent >= 0) {
+		if (drb) s3_softsim_udp_status_sent(pdu, (size_t)n, (unsigned)sent);
 		else dl->rx.rlc.status_needed = false;
-		for (unsigned i = 0; i < S3_LTE_FDD_UL_HARQ_PROCESSES; i++) {
-			if (tx->harq[i].control && tx->harq[i].acknowledged) ev->result = dl_status_acked;
-		}
-		if (drb) rach_dl_aim(dl, ev->seed, dl_aim_status);
+		if (drb) rach_dl_aim(dl, sent, dl_aim_status);
 		if (drb && status.nacks) rach_pin(setup);
 	}
 	/* A STATUS that did not go out is stale: drop it and its blocks, or the next reply is refused (-EBUSY). */
@@ -949,7 +915,10 @@ static SDR_NOINLINE void rach_dl_status(struct lte_ue *ue, struct rach_setup_upl
 	for (unsigned i = 0; i < S3_LTE_FDD_UL_HARQ_PROCESSES; i++) {
 		if (tx->harq[i].control) tx->harq[i] = (struct s3_lte_srb1_tb){0};
 	}
-	if (slot && ev->result == dl_status_no_seed && rach_knock_left(ue, setup)) dl->status_count--;
+	if (slot && asked && sent < 0 && rach_knock_left(ue, setup)) {	/* does not count */
+		dl->status_count--;
+		dl->status_at = before;
+	}
 }
 
 /* SR, seed grant and the staged PUSCH loop for setup->tx; up to dl_reply_srs SRs. */
@@ -958,20 +927,18 @@ static void rach_dl_send(struct lte_ue *ue, struct rach_setup_uplink *setup,
 			 struct dl_tx_event *ev)
 {
 	if (ev->sends < 127U) ev->sends++;
-	const bool own_run = ev != &session.ev;
+	const bool own = ev != &session.ev;	/* not a later packet of the session */
 	/* SRB1 before the bearer: a loop that left bytes without PHICH ACK gets another SR round. */
-	const bool retry = !s3_softsim_bearer() && setup->tx.lcid <= 2;
+	const bool retry = ue->raster.left || (!s3_softsim_bearer() && setup->tx.lcid <= 2);
 	/* A repeated send gives up after two SRs without a seed (~110 ms deaf, not 220). */
 	const unsigned srs = retry && ev->sends > 1 ? 2U : dl_reply_srs;
 	unsigned rounds = 0, idle = 0;
 	for (unsigned attempt = 0; attempt < srs + rounds; attempt++) {
 		int sr = rach_sr(ue, setup, msg4, length);
-		/* Keep sr= and seed= from the same send. */
-		if (ev->seed < 0) ev->sr = (int16_t)sr;
 		if (sr < 0) break;
 		struct esp_sdr_ul_grant grant;
 		unsigned seed;
-		if (!rach_find_setup_seed(ue, setup, (unsigned)sr + 2U, (unsigned)sr + 42U, &grant, &seed)) {
+		if (!rach_find_sr_seed(ue, setup, (unsigned)sr, &grant, &seed)) {
 			const int knocked = rach_knock_miss(ue, setup, dl, &grant, &seed);
 			if (knocked < 0) break;
 			if (knocked == 0) continue;
@@ -979,20 +946,16 @@ static void rach_dl_send(struct lte_ue *ue, struct rach_setup_uplink *setup,
 		dl->noseed_run = 0;
 		const size_t acked = setup->tx.acknowledged;
 		setup->stop_dry = retry;
-		const bool again = !rounds && retry && ev->sends > 1 && ev->run + 1U == dl->run_count;
-		if (again) setup->run = &dl->scratch_run;
-		if (rounds || again) {
+		if (rounds || (retry && own && ev->sends > 1 && ev->seed >= 0)) {
 			rach_send_more(ue, setup, grant, seed, seed + setup_retry_grants);
 		} else {
-			ev->sr = (int16_t)sr;
 			ev->seed = (int16_t)seed;
-			if (own_run && dl->run_count < 1U + dl_replies) ev->run = dl->run_count++;
 			rach_send_loop(ue, setup, dl, grant, seed, setup_reply_grants);
 		}
-		setup->stop_dry = false;
 		idle = setup->tx.acknowledged > acked ? 0 : idle + 1;
-		if (!rach_retry_due(retry, ++rounds, idle, setup->tx.acknowledged, setup->tx.length)) break;
+		if (!rach_retry_due(setup->stop_dry, ++rounds, idle, setup->tx.acknowledged, setup->tx.length)) break;
 	}
+	setup->stop_dry = false;
 	if (retry) ue->attempt.retry_at = (uint16_t)(rach_after_msg4(setup->msg4_cycle) + setup_retry_listen_ms);
 	ev->sent = (uint16_t)setup->tx.submitted;
 	ev->acked = (uint16_t)setup->tx.acknowledged;
@@ -1006,7 +969,7 @@ static int rach_dl_queue(struct lte_ue *ue, struct rach_setup_uplink *setup, str
 {
 	if (auth == S3_LTE_REPLY_UDP_DNS) return s3_lte_srb1_queue(&setup->tx, pdu, (size_t)size);
 	const int ret = s3_lte_srb1_queue_carry(&setup->tx, &ue->srb1_retx, (uint8_t *const[]){dl->sdu, srb1_prev}, pdu,
-						(size_t)size, rach_after_msg4(setup->msg4_cycle), force);
+						(size_t)size, force);
 	return MIN(ret, 0);
 }
 
@@ -1018,7 +981,7 @@ static SDR_NOINLINE void rach_dl_reply(struct lte_ue *ue, struct rach_setup_upli
 {
 	if (dl->tx_count >= dl_replies) return;
 	struct dl_tx_event *ev = &dl->tx[dl->tx_count++];
-	*ev = (struct dl_tx_event){.auth = auth, .sr = -1, .seed = -1, .run = 0xff};
+	*ev = (struct dl_tx_event){.auth = auth, .seed = -1};
 	/* The request answers SetupComplete, so it arrived; a follow-up gets no credit. */
 	if (!follow) (void)s3_lte_srb1_delivered(&setup->tx);
 	ev->queued = (int16_t)rach_dl_queue(ue, setup, dl, pdu, reply_size, auth, follow);
@@ -1101,8 +1064,8 @@ static void rach_dl_udp(struct lte_ue *ue, struct rach_setup_uplink *setup,
 		return;
 	}
 	if (ev->queued == 0) {
-		s3_lte_session_start(&session.s, session_queries(), t0);
-		session.s.end = S3_LTE_HOLD_END_MS;	/* past the 15.5 s cap */
+		s3_lte_session_start(&session.s, S3_LTE_SESSION_MAX, t0);
+		session.s.end = S3_LTE_HOLD_END_MS;	/* never reached (rach_time_back) */
 	}
 	rach_dl_query_end(ue, setup, dl, msg4, length, ev);
 }
@@ -1116,7 +1079,15 @@ static SDR_NOINLINE void rach_session_query(struct lte_ue *ue, struct rach_setup
 	struct dl_tx_event *ev = &session.ev;
 	if (next) {
 		const unsigned now = rach_after_msg4(setup->msg4_cycle);
-		const int q = s3_softsim_hold_next(session.s.started - 1U, now);
+		/* The record holds S3_LTE_SESSION_MAX packets: 4.. become 2.. again (even: the packet buffers alternate). */
+		if (up->query >= 4U) {
+			up->query -= 2U;
+			up->answered = up->answered >> 2 | (up->answered & 1U);	/* bit 0: the first one's, for the outcome */
+			session.s.started -= 2U;
+			session.s.sent >>= 2;
+			session.s.t0 += 2U * S3_LTE_SESSION_TICK_MS;
+		}
+		const int q = s3_softsim_hold_next(session.s.started - 1U);
 		if (q < 0) {
 			session.s.started--;
 			/* Hold mode: no packet waiting: due again soon. */
@@ -1124,7 +1095,7 @@ static SDR_NOINLINE void rach_session_query(struct lte_ue *ue, struct rach_setup
 			return;
 		}
 		dl->query_sent = false;
-		*ev = (struct dl_tx_event){.auth = S3_LTE_REPLY_UDP_DNS, .sr = -1, .seed = -1, .run = 0xff};
+		*ev = (struct dl_tx_event){.auth = S3_LTE_REPLY_UDP_DNS, .seed = -1};
 	} else if (!up->query) {
 		for (unsigned i = 0; i < dl->tx_count; i++) {
 			if (dl->tx[i].auth == S3_LTE_REPLY_UDP_DNS) ev = &dl->tx[i];
@@ -1141,7 +1112,6 @@ SDR_NOINLINE void rach_dl_session(struct lte_ue *ue, struct rach_setup_uplink *s
 				       const uint8_t *msg4, size_t length)
 {
 	struct rach_dl_state *dl = ue->dl_state;
-	memset((uint8_t *)dl + sizeof(dl->setup_run), 0, sizeof(*dl) - sizeof(dl->setup_run));
 	memset(&session, 0, sizeof(session));
 	memset(&ue->g1, 0, sizeof(ue->g1));
 	memset(&ue->attach_gate, 0, sizeof(ue->attach_gate));
@@ -1149,13 +1119,11 @@ SDR_NOINLINE void rach_dl_session(struct lte_ue *ue, struct rach_setup_uplink *s
 	memset(&pin, 0, sizeof(pin));
 	hold_sr.other = 0;
 	hold_sr.last_sent = false;
-	dl->run_count = 1;
 	/* The first TA deadline, latched before the replies' PDUs move sn_done_tx. */
-	dl->ta_deadline = setup->sn_done_tx ?
-		(uint16_t)(setup->sn_done_tx + dl_ta_after_tx_ms + dl_ta_timer_ms) : 0;
+	const unsigned done = setup->sn_done_tx + 4U;	/* its PUSCH */
+	setup->ta = done > 4U ? ta_start(done, done + 4U + S3_LTE_TA_TIMER) : (struct s3_lte_ta){0};
 	memset(&ue->ta_ack, 0, sizeof(ue->ta_ack));
-	setup->ta_on = setup->sn_done_tx;
-	if (setup->ta_on) s3_lte_ta_seed(&setup->ta, setup->sn_done_tx);
+	setup->ta_on = setup->sn_done_tx && !ue->raster.left;	/* a raster's rows cannot move onto a TA copy */
 	/* Every SRB1 PDU goes whole to s3_softsim_answer_srb1() (PDCP COUNTs, AS security). */
 	/* The SetupComplete loop's last grant measured the drift since Msg4. */
 	setup->msg4_cycle += (int64_t)lround(CLAMP(ue->ul_grant_cp_drift, -128, 128) *

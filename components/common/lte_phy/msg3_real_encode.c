@@ -405,8 +405,9 @@ static int pusch_encode_to(const struct esp_sdr_pusch_allocation *grant,
   int tbs = pusch_tbs(grant);
   if (tbs < 0) return tbs;
   if (mac_pdu && mac_size != (size_t)tbs / 8U) return -EMSGSIZE;
-  srsran_mod_t mod = srsran_ra_ul_mod_from_mcs(mcs);
-  uint32_t Qm = mod == SRSRAN_MOD_QPSK ? 2U : mod == SRSRAN_MOD_16QAM ? 4U : 6U;
+  /* No uplink 64QAM in category 1: Qm' = min(4, Qm), the TBS still from the MCS (36.213 8.6.1). */
+  srsran_mod_t mod = mcs > 10U && mcs <= 28U ? SRSRAN_MOD_16QAM : SRSRAN_MOD_QPSK;
+  uint32_t Qm = mod == SRSRAN_MOD_QPSK ? 2U : 4U;
   uint32_t M = l_crbs * SRSRAN_NRE;
   uint32_t n_re = M * 12U;
   uint32_t e_bits = n_re * Qm;
@@ -531,15 +532,10 @@ struct staged_uplink {
   float cfo_step;
 };
 
-/* The pack is PIE (59 us vs 269 per symbol in C); the transform is PIE at 10 MHz, the 20 MHz image selects the
- * C one at boot (no Msg4 with the PIE transform there). NULL: the C one. */
+/* The pack is PIE (59 us vs 269 per symbol in C), the transform too (33.5k vs 60k cycles per 20 MHz symbol, at most
+ * 3 LSB of int16 off the C one). NULL: the C one. */
 #include "pie_kernels.h"
 static msg3_transform_kernel_fn render_transform = pie_ul_symbol_sc16;
-
-void msg3_real_render_pie_transform(bool on)
-{
-  render_transform = on ? pie_ul_symbol_sc16 : NULL;
-}
 
 /* Both CPUs write disjoint DAC samples; bounds per symbol so job order does not matter. */
 static __attribute__((section(".iram1.lte_render")))

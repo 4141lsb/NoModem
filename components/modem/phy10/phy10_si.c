@@ -10,8 +10,6 @@
 #include "sdr_os.h"
 
 
-struct s3_lte_prerach s3_lte_prerach;
-
 /* The last SIB2 read, keyed on SIB1's value tag (36.331 5.2.1.3). */
 static struct {
 	bool valid;
@@ -28,7 +26,7 @@ static int capture_si(struct esp_sdr_rx_burst *burst, uint64_t expected, int *st
 	uint64_t observed;
 	int ret = esp_sdr_rx_capture_at(ESP_SDR_RATE_16MSPS, ESP_SDR_SAMPLES_MAX, burst, at, 5000, &observed);
 	if (ret == 0) {
-		int nominal = lround(((int64_t)expected - (int64_t)observed - 2100) / LTE_DL_CYCLES_PER_SAMPLE);
+		int nominal = lround(((int64_t)expected - (int64_t)observed) / LTE_DL_CYCLES_PER_SAMPLE);
 		*start = esp_sdr_dl_refine_cp(burst->words, burst->count, nominal);
 	}
 	return ret;
@@ -42,20 +40,27 @@ static unsigned next_subframe(uint64_t anchor, unsigned interval, unsigned phase
 	return first + (interval + phase - first % interval) % interval;
 }
 
-static int read_mib(struct s3_lte_system_info *info, struct esp_sdr_rx_burst *burst)
+/* The cell's subframe on our cycle counter: the crystal's stored error, and what the CFO shows of it beyond that. */
+static void set_clock(float cfo)
+{
+	cycles_per_subframe = 1000 * cycles_per_us + (int)lroundf(((float)esp_sdr_get_freq_corr_ppb() - cfo * 1000.0f / cell_dl_mhz) *
+								  (cycles_per_us * 1e-6f));
+}
+
+static int find_mib(struct s3_lte_system_info *info, struct esp_sdr_rx_burst *burst)
 {
 	uint64_t observed;
 	uint64_t anchor = 0;
-	for (unsigned attempt = 0; attempt < 5; attempt++) {
+	for (unsigned attempt = 0; attempt < 10; attempt++) {	/* the S3 tower's CRS is in 3 subframes of 10 */
 		int ret = esp_sdr_rx_capture_at(ESP_SDR_RATE_16MSPS, ESP_SDR_SAMPLES_MAX, burst, 0, 0, &observed);
 		if (ret != 0) return ret;
 		int start, sf;
 		float coherence;
+		if (esp_sdr_dl_get_pci() < 0 && esp_sdr_dl_find_pci(burst->words, (int)burst->count) != 0) continue;
 		if (esp_sdr_dl_sync(burst->words, burst->count, &start, &sf, &coherence, NULL) == 0 &&
 		    coherence >= 0.8f && fabsf(esp_sdr_dl_get_cfo()) <= (float)S3_LTE_SYNC_CFO_MAX_HZ) {
+			set_clock(esp_sdr_dl_get_cfo());
 			anchor = observed + (int64_t)lround(start * LTE_DL_CYCLES_PER_SAMPLE) - sf * cycles_per_subframe;
-			info->cfo = esp_sdr_dl_get_cfo();	/* before a SIB1 fallback's own sync overwrites it */
-			info->sync_cycle = observed;
 			break;
 		}
 	}
@@ -64,14 +69,36 @@ static int read_mib(struct s3_lte_system_info *info, struct esp_sdr_rx_burst *bu
 		uint64_t expected = anchor + next_subframe(anchor, 10, 0) * (uint64_t)cycles_per_subframe;
 		int start;
 		if (capture_si(burst, expected, &start) != 0) continue;
+		/* The CFO from this whole subframe: the first sync's is up to hundreds of Hz off when its capture was cut. */
+		int again, sf;
+		float coherence;
+		if (esp_sdr_dl_sync(burst->words, burst->count, &again, &sf, &coherence, NULL) != 0 || sf != 0 ||
+		    coherence < 0.8f) continue;
+		set_clock(esp_sdr_dl_get_cfo());
+		info->cfo = esp_sdr_dl_get_cfo();	/* before a SIB1 fallback's own sync overwrites it */
 		struct esp_sdr_mib mib;
 		if (esp_sdr_mib_decode(burst->words, burst->count, start, &mib) != 1) continue;
 		if (mib.nprb != 50 || mib.ports != 2 || mib.phich_ext || mib.phich_res != 2) return -ENOTSUP;
+		if (esp_sdr_cell_regs_build(esp_sdr_dl_get_pci(), mib.phich_res, mib.phich_ext) != 0) return -ENOMEM;
 		info->frame_start = expected;
 		info->sfn = mib.sfn;
 		return 0;
 	}
 	return -ENOMSG;
+}
+
+/* The cell's number is looked for (about half a second a capture) only while none is known; one whose MIB
+ * fails three times is forgotten: another cell may be there now. */
+static int read_mib(struct s3_lte_system_info *info, struct esp_sdr_rx_burst *burst)
+{
+	static uint8_t misses;
+	const int ret = find_mib(info, burst);
+	misses = ret == -ENOMSG ? misses + 1U : 0;
+	if (misses >= 3U) {
+		misses = 0;
+		esp_sdr_dl_set_pci(-1);
+	}
+	return ret;
 }
 
 static int read_sib1(struct s3_lte_system_info *info, struct esp_sdr_rx_burst *burst)
@@ -132,8 +159,7 @@ int s3_lte_read_system_info(struct lte_ue *ue, struct s3_lte_system_info *info)
 		lte_note(ue, LTE_NOTE_SI_SIB1);
 		return ret;
 	}
-	info->sib2_cached = sib2_cache.valid && sib2_cache.tag == info->sib1.si_value_tag;
-	if (info->sib2_cached) {
+	if (sib2_cache.valid && sib2_cache.tag == info->sib1.si_value_tag) {
 		info->rach = sib2_cache.rach;
 	} else {
 		ret = read_sib2(info, &burst);
@@ -146,5 +172,6 @@ int s3_lte_read_system_info(struct lte_ue *ue, struct s3_lte_system_info *info)
 		sib2_cache.tag = info->sib1.si_value_tag;
 		sib2_cache.rach = info->rach;
 	}
-	return 0;
+	/* The PRACH is timed from the MIB's frame: a fresh one after a long search for SIB2. */
+	return sdr_cycles64() - info->frame_start > 1000ULL * cycles_per_subframe ? read_mib(info, &burst) : 0;
 }

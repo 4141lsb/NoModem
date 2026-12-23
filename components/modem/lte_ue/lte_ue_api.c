@@ -33,15 +33,7 @@ int32_t lte_ue_board_xtal_ppb(int32_t fallback)
 void esp_sdr_seq_pregen(void);
 
 /* The cell of this build, the only one (menuconfig "LTE cell and board"). */
-enum { lab_dl_khz = cell_dl_mhz * 1000, lab_pci = ESP_SDR_DL_PCI, lab_bandwidth_mhz = 10 };
-
-static const struct rach_options lte_ue_tuning_default = {
-	.rapid = LTE_PRACH_RAPID_DEFAULT, .prach_rb = -1,
-	.common = {.prach_index = 3, .contention_timer = 64, .max_msg3_tx = 5,
-		   .n1pucch = CONFIG_LTE_CELL_N1_PUCCH_AN, .pucch_cqi_prbs = CONFIG_LTE_CELL_NRB_CQI,
-		   .pucch_delta_shift = CONFIG_LTE_CELL_DELTA_SHIFT},
-	.prach_subframe = 1,
-};
+enum { lab_dl_khz = cell_dl_mhz * 1000, lab_bandwidth_mhz = 10 };
 
 static struct rach_dl_state dl_state;
 static struct lte_ue lte_ue_instance;
@@ -76,6 +68,7 @@ lte_ue_err_t lte_ue_start(const struct lte_ue_config *config, lte_ue_t **handle)
 	if (lte_phy_mem_init() != 0) return LTE_UE_ERR_RADIO_FAILED;
 	esp_sdr_seq_pregen();
 	(void)esp_sdr_tx_set_gain(0);
+	(void)esp_sdr_rx_set_gain(40);
 	ue->state = LTE_UE_STATE_IDLE;
 	*handle = ue;
 	return LTE_UE_OK;
@@ -124,16 +117,11 @@ void lte_ue_status(const lte_ue_t *ue, struct lte_ue_status *out)
 
 /* One attempt */
 
-void lte_facts_session(struct lte_ue *ue, bool listen)
+void lte_facts_session(struct lte_ue *ue)
 {
 	struct lte_facts *f = &ue->facts;
 	const struct rach_dl_state *dl = ue->dl_state;
 
-	if (ue->knock.trying) return;
-	f->setup_submitted = dl->setup_run.submitted;
-	f->setup_acked = dl->setup_run.acknowledged;
-	f->setup_total = dl->setup_run.total;
-	if (!listen) return;
 	f->session = true;
 	for (unsigned i = 0; i < dl->nas_count && i < dl_nas_events; i++) {
 		const struct dl_nas_event *e = &dl->nas[i];
@@ -184,8 +172,7 @@ void lte_facts_session(struct lte_ue *ue, bool listen)
 	f->query_tried = up->tried && up->ul_size != 0;
 	f->query_sent = dl->query_sent;
 	f->answered = (up->answered & 1U) != 0;
-	const unsigned stops = MIN(ue->knock.stops, S3_LTE_KNOCK_SESSION_STOPS);
-	f->knock_failed = stops && !ue->knock.stop[stops - 1U].live && !ue->knock.stop[stops - 1U].resumed;
+	f->knock_failed = ue->knock.failed;
 	f->noseed2 = dl->noseed2;
 }
 
@@ -193,12 +180,13 @@ lte_ue_err_t lte_ue_connect(lte_ue_t *ue, const struct lte_ue_tower *tower)
 {
 	if (!started(ue) || !ue->config.allow_tx || !tower) return LTE_UE_ERR_INVALID_ARGUMENT;
 	if (!s3_softsim_loaded()) return LTE_UE_ERR_NO_SIM;
-	if (tower->dl_khz != lab_dl_khz || tower->pci != lab_pci || tower->bandwidth_mhz != lab_bandwidth_mhz) {
+	if (tower->dl_khz != lab_dl_khz || tower->bandwidth_mhz != lab_bandwidth_mhz) {
 		return LTE_UE_ERR_TOWER_NOT_SUPPORTED;
 	}
 	if (ue->busy) return LTE_UE_ERR_RADIO_BUSY;
+	if (tower->pci < 504U) esp_sdr_dl_set_pci(tower->pci);	/* else found, or kept from the last sign-in (read_mib) */
 
-	struct rach_options options = lte_ue_tuning_default;	/* rach_run writes into it */
+	struct rach_options options = {.rapid = LTE_PRACH_RAPID_DEFAULT, .prach_subframe = 1};	/* the rest: SIB2's */
 	/* steps 0..17; a refused value keeps the previous step */
 	if (esp_sdr_tx_set_gain(ue->config.tx_gain) != 0) return LTE_UE_ERR_INVALID_ARGUMENT;
 
@@ -262,5 +250,4 @@ lte_ue_err_t lte_ue_hold(lte_ue_t *ue, const struct lte_ue_tower *tower, const s
 	return err;
 }
 
-_Static_assert((int)LTE_UE_HOLD_PACKETS == (int)S3_LTE_SESSION_MAX, "one packet per session query slot");
 _Static_assert((int)LTE_UE_HOLD_MTU + (int)S3_LTE_PDCP_DRB_HEADER <= UINT8_MAX, "the resend record's 8-bit offsets");

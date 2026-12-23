@@ -22,16 +22,23 @@ static inline int riv_to_rb(uint32_t riv, uint32_t n_rb, uint32_t *rb_start, uin
 	return 0;
 }
 
-#if CONFIG_LTE_PHY_ANY_CELL
-/* Receive-only builds for any cell (apps/cell_scan): esp_sdr_dl_set_pci() first; the sign-in decoders refuse. */
-#define ESP_SDR_DL_PCI (-1)
-/* The PDCCH REG tables of a 50 PRB cell (1 or 2 ports, normal CP): MIB's PHICH resource (0..3: Ng 1/6, 1/2, 1, 2) and
- * duration. 0 or -1. */
+/* A cell's control-region REG tables, made on the chip (cell_regs.c, as srsRAN's srsran_regs_init; normal CP, FDD,
+ * 1 or 2 ports). Entries: 12 * nprb * OFDM symbol + the REG's first RE. The caller gives phich (up to 25 groups at 100
+ * PRB) and pdcch[3] (cap entries each, ~800 at 100 PRB CFI 3); nregs[c] is a multiple of 9 (CCEs). */
+struct lte_regs {
+	uint16_t pcfich[4];
+	uint16_t (*phich)[3];
+	uint16_t *pdcch[3];
+	uint16_t nregs[3];
+	int cap;
+	uint8_t phich_groups;
+};
+/* MIB's PHICH resource (0..3: Ng 1/6, 1/2, 1, 2) and duration. 0 or -1. */
+int lte_regs_make(int pci, int nprb, int phich_res, bool phich_ext, struct lte_regs *out);
+
+/* The REG tables of a 50 PRB cell (1 or 2 ports, normal CP), needed by every control channel decoder: MIB's PHICH
+ * resource (0..3: Ng 1/6, 1/2, 1, 2) and duration. 0 or -1. */
 int esp_sdr_cell_regs_build(int pci, int phich_res, bool phich_ext);
-#else
-/* The 10 MHz cell's physical cell id (menuconfig "LTE cell and board"; the 10 MHz decoders assume it). */
-#define ESP_SDR_DL_PCI CONFIG_LTE_CELL_PCI
-#endif
 
 /* The decoder uses a 15.36 MS/s grid even when the ADC captures at 16 MS/s. */
 #define ESP_SDR_DL_SUBFRAME_SAMPLES 15360
@@ -46,6 +53,7 @@ static inline int esp_sdr_dl_subframe_start(int start, int current_sf, int targe
 
 int esp_sdr_dl_sync(const uint32_t* words, int n, int* start11_out, int* sf_out, float* coh_out, int* slot16_out);
 void esp_sdr_dl_set_cfo(float hz);
+int esp_sdr_dl_track_cfo(const uint32_t *words, int n, int start, int sf, float *coh);
 float esp_sdr_dl_get_cfo(void);
 int esp_sdr_pcfich(const uint32_t* words, int n, int start, int sf, int* cfi_out, float* metric_out);
 int esp_sdr_sib1_from_capture(const uint32_t* words, int n, uint8_t* out);
@@ -86,6 +94,7 @@ struct esp_sdr_rrc_setup_sr {
 	bool cqi_subband;      /* cqi-FormatIndicatorPeriodic is subbandCQI */
 	uint16_t cqi_pmi_index;      /* I_CQI/PMI */
 	uint16_t ri_index;           /* I_RI */
+	uint16_t t_poll_ms;          /* SRB1 t-PollRetransmit */
 };
 int esp_sdr_msg4_setup_request(const uint8_t *pdu, size_t size, const uint8_t *ccch,
 			      struct esp_sdr_rrc_setup_sr *sr);
@@ -120,16 +129,17 @@ struct esp_sdr_mib { int ok, nprb, phich_ext, phich_res, sfn, ports; };
 int esp_sdr_mib_decode(const uint32_t* words, int n, int start, struct esp_sdr_mib* mib);
 struct esp_sdr_sib1_cell {
 	int mcc, mnc, mnc_digits, nplmn, barred;
-	unsigned si_period_frames, si_window_ms, si_value_tag;
+	unsigned si_period_frames, si_window_ms, si_value_tag, band;
 	bool tdd;
 };
 int esp_sdr_sib1_parse(const uint8_t* sib1, int nbytes, struct esp_sdr_sib1_cell* c);
 struct esp_sdr_sib2_rach {
 	uint16_t root, n1pucch;
 	uint8_t prach_index, prach_rb, zcz, group_a_preambles;
-	uint8_t contention_timer, max_msg3_tx;
+	uint8_t rar_window, contention_timer, max_msg3_tx;
 	uint8_t pucch_delta_shift, pucch_cqi_prbs, pucch_cs;
 	bool high_speed, extended_ul_cp, pusch_ref_nondefault;
+	uint16_t mbsfn;	/* bit n: subframe n is an MBSFN one in every frame, it carries no data block of ours */
 };
 int esp_sdr_sib2_parse(const uint8_t *si, size_t size, struct esp_sdr_sib2_rach *rach);
 bool esp_sdr_prach_format0_opportunity(unsigned index, unsigned sfn, unsigned subframe);
@@ -137,6 +147,10 @@ bool esp_sdr_prach_format0_opportunity(unsigned index, unsigned sfn, unsigned su
 int esp_sdr_si_from_capture(const uint32_t *words, int n, int start, int sf,
 			   uint8_t *out, size_t capacity);
 void esp_sdr_dl_set_pci(int pci);
+int esp_sdr_dl_get_pci(void);	/* -1: not known */
+/* The number of the cell on this carrier (any capture of a subframe with its CRS in both slots), set for the decoders: 0,
+ * or -1 when none stands out. Only a guess until its MIB decodes. */
+int esp_sdr_dl_find_pci(const uint32_t *words, int n);
 int esp_sdr_dl_sync_timing(const uint32_t* words, int n, int* slot16_out);
 int esp_sdr_dl_refine_cp(const uint32_t *words, int n, int nominal);
 /* Like esp_sdr_dl_refine_cp (+-224), searching +-radius 16 MS/s samples. *locked (may be NULL): a CP peak was found, else the result is nominal. reject_edge (narrow windows): a peak

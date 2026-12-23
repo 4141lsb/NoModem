@@ -61,20 +61,6 @@ srsran_mod_t srsran_ra_dl_mod_from_mcs(uint32_t mcs, bool use_tbs_index_alt)
   }
 }
 
-srsran_mod_t srsran_ra_ul_mod_from_mcs(uint32_t mcs)
-{
-  /* TS 36.213 table 8.6.1-1 */
-  if (mcs <= 10) {
-    return SRSRAN_MOD_QPSK;
-  } else if (mcs <= 20) {
-    return SRSRAN_MOD_16QAM;
-  } else if (mcs <= 28) {
-    return SRSRAN_MOD_64QAM;
-  } else {
-    return SRSRAN_MOD_BPSK;
-  }
-}
-
 /* TS 36.213 table 7.1.7.2.1-1 */
 int srsran_ra_tbs_from_idx(uint32_t tbs_idx, uint32_t n_prb)
 {

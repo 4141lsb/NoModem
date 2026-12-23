@@ -289,3 +289,90 @@ int esp_sdr_tx_fire_frame(const size_t counts[3], uint32_t target_cycle)
 {
 	return fire_frame_exact(counts, target_cycle);
 }
+
+/* The stream: fire_frame_exact's seams, slot after slot, bank 2 seaming back into bank 0 through the same
+ * staged_rearm, so every seam is the same ESP_SDR_SEAM_CYCLES hole. A silent slot (skipped or late) waits for
+ * the playing bank's DONE, stops the engine and hands every bank back to the CPU; the next played slot arms like
+ * bank 0 of a frame. Every slot advances the arming time by its bank's length and seam, played or not, so the
+ * timeline never slips. Own section: --gc-sections drops it from images that never stream (the UE apps), so
+ * their fire code keeps its address. */
+__attribute__((noinline, section(".iram1.sdr_stream")))
+static int fire_stream_exact(const size_t counts[3], uint32_t target_cycle, esp_sdr_tx_slot_fn_t fn, void *user,
+			     struct esp_sdr_tx_stream_stats *st)
+{
+	const uint32_t rate_hz = esp_sdr_tx_rate_hz(dac_rate);
+	const uint32_t cps = rate_hz != 0U ? sdr_cycles_per_sec() / rate_hz : 0U;
+	const uint32_t guard = sdr_us_to_cycles(20), pre = sdr_us_to_cycles(ESP_SDR_TX_STREAM_LEAD_US);
+	const uint32_t timeout = sdr_us_to_cycles(DUMP_TIMEOUT_US);
+	const uint32_t rate = dac_rate == ESP_SDR_RATE_80MSPS ? DAC_CTRL_80MSPS : 0U;
+	uint32_t ctrl[3], bank[3], step[3], t = target_cycle + guard, fired = 0U;
+	enum esp_sdr_tx_slot next = ESP_SDR_TX_SLOT_PLAY;
+	bool playing = false, done = true;
+
+	if (fn == NULL || cps == 0U) return -EINVAL;
+	for (size_t i = 0; i < 3U; i++) {
+		if (counts[i] < ESP_SDR_SAMPLES_MIN || counts[i] > ESP_SDR_SAMPLES_MAX) return -EINVAL;
+		ctrl[i] = DUMP_CTRL_RUN | rate | FIELD_PREP(DUMP_CTRL_COUNT, counts[i]);
+		bank[i] = dac_bank_select_value((int)i);
+		step[i] = counts[i] * cps + ESP_SDR_SEAM_CYCLES;
+	}
+	if ((int32_t)(target_cycle - pre - sdr_cycles32()) <= 0) return -ETIME;
+	for (uint32_t k = 0;; k++) {
+		const uint32_t i = k % 3U, arm = t - guard;
+		bool on_time = (int32_t)(arm - pre - sdr_cycles32()) > 0;
+
+		if (next == ESP_SDR_TX_SLOT_PLAY && on_time) {
+			sdr_irq_state_t key;
+
+			while ((int32_t)(arm - pre - sdr_cycles32()) > 0) {
+			}
+			key = sdr_irq_mask();
+			/* An interrupt between the spin and the mask can make the arming late: then the slot stays silent. */
+			on_time = (int32_t)(arm - sdr_cycles32()) > 0;
+			if (on_time) {
+				if (playing) {
+					done = staged_rearm(arm, timeout / 8U, bank[i], ctrl[i], t,
+							    ctrl[i] | DUMP_CTRL_TRIGGER);
+				} else {
+					(void)staged_arm_at(arm, bank[i], ctrl[i]);
+				}
+				if (done) fired = staged_fire(t, ctrl[i], ctrl[i] | DUMP_CTRL_TRIGGER);
+			}
+			sdr_irq_restore(key);
+			if (!done) return -ETIMEDOUT;
+		}
+		if (next == ESP_SDR_TX_SLOT_PLAY && on_time) {
+			playing = true;
+			st->played++;
+		} else {
+			if (next == ESP_SDR_TX_SLOT_PLAY) st->late++;
+			if (next == ESP_SDR_TX_SLOT_SKIP) st->skipped++;
+			/* Silent slot: once the playing bank is done, the engine stops and every bank is the CPU's. */
+			if (playing) {
+				do {
+					done = (REG_READ(DAC_TRIG_REG) & DUMP_CTRL_DONE) != 0U;
+				} while (!done && (int32_t)(sdr_cycles32() - fired - timeout) < 0);
+				if (!done) return -ETIMEDOUT;
+				REG_WRITE(DAC_TRIG_REG, 0);
+				dac_cpu_own();
+				playing = false;
+			}
+			if (next == ESP_SDR_TX_SLOT_STOP) return 0;
+			/* The slot function runs at its slot's time, played or not. */
+			while ((int32_t)(arm - sdr_cycles32()) > 0) {
+			}
+		}
+		next = fn(user, k, t + step[i] - guard - pre - sdr_us_to_cycles(1));
+		t += step[i];
+	}
+}
+
+int esp_sdr_tx_fire_stream(const size_t counts[3], uint32_t target_cycle, esp_sdr_tx_slot_fn_t fn, void *user,
+			   struct esp_sdr_tx_stream_stats *stats)
+{
+	struct esp_sdr_tx_stream_stats unused;
+
+	if (stats == NULL) stats = &unused;
+	*stats = (struct esp_sdr_tx_stream_stats){0};
+	return fire_stream_exact(counts, target_cycle, fn, user, stats);
+}

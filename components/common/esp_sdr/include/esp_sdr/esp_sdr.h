@@ -63,8 +63,8 @@ int esp_sdr_fastlock_is_on(void);
 void esp_sdr_fastlock_set_settle(uint32_t us);
 uint32_t esp_sdr_retune_settle_us(void);
 
-/** The LO's offset from the frequency asked for (Hz at the RF): vendor calls take whole kHz at the PLL, so up to
- * 500 Hz remains. */
+/** The LO's offset from the frequency asked for (Hz at the RF): the vendor call takes whole kHz and its PLL word
+ * steps by 458 Hz, so up to 730 Hz remains at the PLL (esp_sdr_pll.h). */
 int32_t esp_sdr_get_lo_residual_hz(void);
 /** The offset a tune to @p mhz (no kHz offset) leaves at the current crystal correction, as above, without tuning. */
 int32_t esp_sdr_lo_residual_at_hz(uint32_t mhz);

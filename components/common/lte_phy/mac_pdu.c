@@ -130,9 +130,12 @@ static bool rrc_srb1(struct rrc_bits *in, struct esp_sdr_rrc_setup_sr *sr)
   if (rrc_read(in, 1) || rrc_read(in, 1)) return false; /* One SRB and no extensions. */
   unsigned fields = rrc_read(in, 2);
   if (rrc_read(in, 1)) return false; /* SRB identity 1. */
+  sr->t_poll_ms = 45; /* SRB1 default (TS 36.331 9.2.1.1) */
   if ((fields & 2) && !rrc_read(in, 1)) {
     if (rrc_read(in, 3) != 0) return false; /* Root RLC-Config AM. */
-    rrc_read(in, 27); /* AM timers and poll thresholds. */
+    unsigned t = rrc_read(in, 6); /* t-PollRetransmit: ms5..ms250 by 5, ms300..ms500 by 50 */
+    sr->t_poll_ms = (uint16_t)(t < 50 ? 5 * (t + 1) : t < 55 ? 50 * (t - 44) : 500);
+    rrc_read(in, 21); /* Other AM timers and poll thresholds. */
   }
   if ((fields & 1) && !rrc_read(in, 1)) {
     if (rrc_read(in, 1)) return false;
