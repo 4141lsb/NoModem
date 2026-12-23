@@ -139,13 +139,16 @@ Just the **ESP32-S3** and a USB cable (no SoftSIM needed yet). The scanner has n
 at all (the build checks it). Receiving the broadcast part of LTE, what every phone reads before signing in, is
 allowed in most countries; check your local rules.
 
-**1. Flash** from your browser (Chrome or Edge, [flash page](docs/flash/), one click), or build it (the first build takes a while):
+**1. Flash** from your browser (Chrome or Edge, [flash page](https://jonathanmuller.github.io/NoModem/), one click), or build it (the first build takes a while):
 
 ```sh
 cd apps/cell_scan
 idf.py set-target esp32s3
 idf.py build flash monitor      # the board's native USB port, often marked "USB"
 ```
+
+Board with only a USB-UART port (a CH343 or CP2102 chip next to the USB socket, no native USB)? Build with
+`idf.py -D CONSOLE_UART=1 set-target esp32s3`: the `lte>` prompt is then on that port (UART0, 115200 baud).
 
 **2. Check the board** (under half a minute, works anywhere: it uses built-in test signals):
 
@@ -154,14 +157,17 @@ lte> selftest
 selftest: 30 cells, 0 wrong; noise only: 0 phantoms of 10; per burst: search 41 ms, identify 534 ms
 ```
 
-**3. Scan one band** (about 1.5 minutes; `scan` alone does every band it reaches, about 7 minutes):
+**3. Scan one band** (about 1.5 minutes; `scan` alone does every band it reaches, about 7 minutes. Until a
+cell has given the crystal value, the scanner searches a wider offset and takes about twice as long: about 3 minutes
+for `scan 1`, about 14 for `scan`):
 
 ```
 lte> scan 1
 ```
 
 You get a table like the one above, and the board's crystal is measured and stored for every firmware
-here. Then try `lock 2140.0` for a live signal meter, `xtal` to see the crystal value.
+here. Any key stops a scan early, with the cells found so far. Then try `lock 2140.0` for a live signal meter,
+`xtal` to see the crystal value.
 
 ### Tips
 
@@ -242,7 +248,8 @@ test cell, over a cable; a new run on a normal cell is still to be done.
 | ✅ Reconnects by itself when a link ends | |
 | 🧪 20 MHz cells: connects on most tries | |
 
-<sub>Scanner: proven on lab cells; a receive-only run with an antenna is next.</sub>
+<sub>Scanner: proven on lab cells; receive-only runs with an antenna on real networks are in the board reports
+(issues #11, #20).</sub>
 
 ## Connect to a real network (lab)
 
@@ -367,6 +374,7 @@ What you need, how to build it and how to start it: [Getting started](docs/getti
 - **[Post your scan](../../issues/new?template=scan-report.yml)**: which bands and cells your board hears (hide the cell identity and area code).
 - **[Report your board](../../issues/new?template=board-report.yml)**: WROOM variant, antenna, crystal value.
 - **[Pick a roadmap item](docs/roadmap.md)**: good first issues are marked.
+- **[Propose your ideas](../../issues/new)**: new features, use cases, even wild ones.
 
 | Not yet: help wanted | |
 |---|---|
@@ -378,6 +386,20 @@ What you need, how to build it and how to start it: [Getting started](docs/getti
 | Test cell: two phones at a time (tried in the lab, not in this code) | ⬜ |
 | 5G beyond the scanner: no 5G phone and no 5G test cell here | ⬜ |
 | IPv6, SMS, roaming, power saving | ⬜ |
+
+## Support the project
+
+NoModem is a side project, tested in short slots in an academic lab close to my place that lets me use its test
+cell between their own experiments (I can't name them, but big thank you, professor!).
+
+What helps most is in [Join in](#join-in): board reports, PRs and ideas. If you have some spare money and want to
+see it move faster, [sponsor me](https://github.com/sponsors/jonathanmuller): two bladeRF 2.0 SDRs (one as a reference
+cell, one as a reference phone) would give me a small lab at home, for testing every evening instead of every few
+weeks, and for base station mode ([#34](../../issues/34)).
+
+**Bought so far:** nothing yet.
+
+NoModem has no token or coin. Any crypto using its name isn't mine.
 
 ## Docs
 

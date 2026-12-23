@@ -12,7 +12,7 @@ part of LTE is allowed in most countries; check your local rules.
 You need any ESP32-S3 board with 4 MB flash or more (a WROOM dev kit is the easiest) and its native USB port (often marked "USB"). The PCB
 antenna hears strong cells; a "-1U" kit with an external antenna hears more.
 
-**Flash it** from the browser: open the project's flash page (`docs/flash/`, published with the releases) in
+**Flash it** from the browser: open the [flash page](https://jonathanmuller.github.io/NoModem/) in
 Chrome or Edge, plug the board in, press Install (leave "erase" unticked to keep a stored crystal value). Or build
 it with ESP-IDF v6.1.1:
 
@@ -23,22 +23,32 @@ idf.py set-target esp32s3
 idf.py build flash monitor
 ```
 
+If the board's only USB port goes through a USB-UART chip (CH343, CP2102) instead of the S3's native USB, use
+`idf.py -D CONSOLE_UART=1 set-target esp32s3`: the console then runs on UART0 (115200 baud), the port that chip
+gives you.
+
 **Commands** at the `lte>` prompt:
 
 | Command | What |
 |---|---|
-| `scan` | Every 100 kHz of the FDD downlink bands the radio reaches (1840-1880, 1930-2020, 2110-2200, 2350-2360, 2620-2690 MHz) |
+| `scan` | Every 100 kHz of the FDD downlink bands the radio reaches (1840-1880, 1930-2020, 2110-2200, 2350-2360, 2620-2690 MHz); any key stops it (every `scan` form), the table then shows what it found so far |
 | `scan <band>` | One band, e.g. `scan 1` |
 | `scan <from> <to>` | A range in MHz, e.g. `scan 2110 2170` |
 | `nr` / `nr <band>` / `nr <MHz>` | 5G NR cells (n1, n3 above 1840 MHz, n7, n25, n30, n34, n38-n41, n66, n70): SSB frequency, PCI, signal and the MIB. Faster after an LTE `scan` has stored the crystal. No SIB1, so no operator name |
 | `lock <MHz> [PCI]` | Signal meter for the strongest cell there (or that PCI), a line about every second; any key stops |
-| `xtal` / `xtal clear` / `xtal set <ppb>` | Show / forget / store the crystal correction (`set`: a value you measured, e.g. with `ppb` and `lock`, when no cell is strong enough for a MIB) |
+| `xtal` / `xtal set <ppb>` / `xtal clear` | Show / store by hand (a value you measured, e.g. with `ppb` below and `lock`) / forget the crystal correction |
 | `selftest` | Made-up cells through the detector: should end with `0 wrong` and `0 phantoms` |
+| `diag <MHz>` | One raster point with every step of the search printed (the crystal value is not stored) |
+| `ppb <value>` | Sets the crystal correction (ppb, positive when the board's clock runs high) until the next reset, without storing it: for a board whose cells never give a MIB. A steady `lock` offset of +46.9 kHz at 2137.5 MHz is `ppb -21941` |
+| `gain <index>` | Fixed receive gain, an index into the radio's gain table, not dB (the start sets 40; `-1` hands it to the radio's AGC) |
+| `heap` | Free internal RAM, its low point, and the unused stack of the scan task |
 
 **The table:** frequency, band, cell number (PCI), FDD or TDD, width and antenna ports (from the cell's MIB),
-signal (dB, relative to this board's input) and SNR. For 10 MHz cells with 2 ports, `details` shows the cell's
-SIB1: its operators (PLMN, MCC/MNC), area code (TAC) and 28-bit cell identity. Other widths say `details: 10 MHz
-cells only for now`. TDD cells are listed as not supported; extended-CP cells (rare) may be missed. Every cell also gets one `JSON` line.
+signal (dB, relative to this board's input) and SNR. For 10, 15 and 20 MHz FDD cells with 2 or 4 ports, `details`
+shows the cell's SIB1: its operators (PLMN, MCC/MNC), area code (TAC) and 28-bit cell identity. 15 and 20 MHz need
+a board with PSRAM (`details: 15/20 MHz cells need a board with PSRAM`). Other widths say `details: 10, 15 and 20
+MHz cells only for now`; 1-port cells say `details: 2- and 4-port cells only for now`. TDD cells are listed as not
+supported; extended-CP cells (rare) may be missed. Every cell also gets one `JSON` line.
 A very strong cell (for example one cabled to the board) also reaches the radio 16, 32 or 48 MHz away from its
 frequency, because the 16 MS/s capture folds them onto each other. The scanner re-checks every cell it finds with a
 40 MS/s capture, where such copies land elsewhere, and lists only the real one.

@@ -10,12 +10,29 @@
 typedef float complex cf;
 
 #define L20_NFFT 2048
-#define L20_NSC 1200
-#define L20_NCRS 200          /* CRS per port and symbol */
+/* The cell's PRBs: 100, or 75 or 100 from lte20_cell_set() (any-cell builds); subcarriers and CRS per port and
+ * symbol follow. Arrays take the 100 PRB maximum. */
+#if CONFIG_LTE_PHY_ANY_CELL
+extern int l20_nprb;
+#define L20_NPRB l20_nprb
+#else
+#define L20_NPRB LTE20_NPRB
+#endif
+#define L20_NSC (12 * L20_NPRB)
+#define L20_NCRS (2 * L20_NPRB)
+#define L20_NSC_MAX (12 * LTE20_NPRB)
+#define L20_NCRS_MAX (2 * LTE20_NPRB)
+/* Bits of a localized allocation (RIV), ceil(log2(N (N + 1) / 2)): 13 at 100 PRB, 12 at 75; DCI 0/1A: 15 more. */
+#define L20_RIV_BITS (L20_NPRB > 90 ? 13 : 12)
 #define L20_UP 96             /* 30.72 = 40 * 96 / 125 */
 #define L20_DOWN 125
 #define L20_ADV 12            /* FFT window start, 30.72 MS/s samples inside the cyclic prefix */
 #define L20_VSHIFT (LTE20_PCI % 6)
+#if CONFIG_LTE_PHY_ANY_CELL
+#define L20_FOUR (l20_regs.ports == 4) /* lte20_cell_set() */
+#else
+#define L20_FOUR 0
+#endif
 #define L20_BUFS 3
 
 /* The subframe start nearest to nominal within +-radius, by the CPs of symbols 0 and 4 (1 and 2 in a control
@@ -35,7 +52,7 @@ struct l20_mem {
 	int16_t *fft[L20_BUFS];
 	int16_t *w;
 	uint16_t *bin;
-	int8_t *soft;      /* PDCCH soft bits, 84 CCEs of 72 */
+	int8_t *soft;      /* PDCCH soft bits, 87 CCEs of 72 */
 	uint8_t *scramble; /* PDCCH scrambling bits, packed */
 	uint8_t *trace;    /* Viterbi decisions, 16-byte aligned */
 	/* Resampler tables in RAM: the vector kernel's flash loads fault when both cores run it. */
@@ -43,9 +60,12 @@ struct l20_mem {
 	const int32_t *rs_step;
 };
 #define L20_TRACE_BYTES (116 * 64)
+/* Work memory of the any-cell builds (the scanner, short of internal RAM): PSRAM when the board has it, else
+ * internal; other builds internal only. 16-byte aligned; free with free(). */
+void *l20_alloc(size_t n);
 #define L20_PDCCH_BITS (87 * 72) /* 87 CCEs: CFI 3 at Ng 1/6 */
 extern struct l20_mem l20;
-/* The cell's REG tables (lte_regs_make), made by lte20_rx_sync() from the PCI and the MIB. */
+/* The cell's REG tables (lte_regs_make), made by lte20_rx_sync() or lte20_cell_set() from the PCI and the MIB. */
 extern struct lte_regs l20_regs;
 
 /* Input samples per subframe offset: symbol l's useful part starts at this 30.72 MS/s sample. */
@@ -91,10 +111,13 @@ static inline cf l20_at(const int16_t *buf, int sc)
 	return (float)p[0] + (float)p[1] * I;
 }
 
-/* CRS of one port in symbol l (0 or 4) of slot ns: pilot m at subcarrier 6 m + *first, h[m] = y conj(r). */
-void l20_crs(const int16_t *buf, unsigned ns, unsigned l, unsigned port, cf h[L20_NCRS], int *first);
+/* The subcarrier-to-bin map for L20_NSC (lte20_init, lte20_cell_set). */
+void l20_bins(void);
+
+/* CRS of one port in symbol l of slot ns (ports 0/1: l 0 or 4; ports 2/3: l 1): pilot m at subcarrier 6 m + *first, h[m] = y conj(r). */
+void l20_crs(const int16_t *buf, unsigned ns, unsigned l, unsigned port, cf *h, int *first);
 /* Smooth pilot estimates in place (3 taps). */
-void l20_crs_smooth(cf h[L20_NCRS]);
+void l20_crs_smooth(cf *h);
 /* The channel of a port at subcarrier k from its pilots (first as l20_crs gave it). */
 static inline cf l20_h(const cf *h, int first, int k)
 {
@@ -121,8 +144,12 @@ static inline void l20_sfbc(cf ra, cf rb, cf h0a, cf h1a, cf h0b, cf h1b, float 
 
 /* What lte20_control() leaves for lte20_pdsch() on the same capture. */
 struct l20_control_state {
-	cf h0[L20_NCRS], h1[L20_NCRS]; /* symbol 0, smoothed */
+	cf h0[L20_NCRS_MAX], h1[L20_NCRS_MAX]; /* symbol 0, smoothed */
 	int first0, first1;
+#if CONFIG_LTE_PHY_ANY_CELL
+	cf *h2, *h3; /* 4 ports (L20_NCRS_MAX each, lte20_init): symbol 1's, turned back to symbol 0's phase, smoothed */
+	int first2, first3;
+#endif
 	int shift;
 	int start;
 	unsigned sf;
@@ -136,7 +163,12 @@ static inline float l20_cfo_turn(int l)
 {
 	return l20_cfo_hz * (float)(l20_symbol_offset(l) - l20_symbol_offset(0)) * (float)(2.0 * M_PI / 30720000.0);
 }
+#if CONFIG_LTE_PHY_ANY_CELL /* the scanner is short of internal RAM: in lte20_init()'s memory */
+extern struct l20_control_state *l20_cs_mem;
+#define l20_cs (*l20_cs_mem)
+#else
 extern struct l20_control_state l20_cs;
+#endif
 
 /* HARQ soft combining: the time in subframes (sf_abs), and the age check freeing a held block 40 ms after its
  * failure. */

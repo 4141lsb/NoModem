@@ -17,7 +17,6 @@ enum {
 #define pucch_per_prb (36U / LTE20_DELTA_SHIFT) /* resources per PRB: 12 shifts x 3 covers (nCS-AN 0) */
 
 struct esp_sdr_sib2_rach lte20_sib2; /* read from the cell before any send */
-struct lte20_carrier lte20_carrier;
 
 unsigned lte20_ul_mhz(unsigned band, unsigned dl_mhz)
 {

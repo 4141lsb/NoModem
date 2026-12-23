@@ -15,26 +15,57 @@
 #include "lte20_priv.h"
 
 enum {
-	dci_bits = 28,                    /* formats 0/1A at 100 PRB, FDD */
-	dci2_bits = 51,                   /* format 2, two ports */
+	dci2_bits = 51,                   /* format 2 at 100 PRB, two ports */
 	dci_max = dci2_bits + 16,
 	coded_max = 3 * dci_max,          /* 201 */
 	cce_bits = 72,
 	max_cce = L20_PDCCH_BITS / cce_bits,
 };
 
-/* REG entries 1200 * symbol + k0. The PDCCH lists of CFI 1, 2, 3 share one buffer (at most 189, 486, 783 at 100 PRB). */
-static uint16_t phich_regs[25][3], pdcch_regs[200 + 500 + 800];
-struct lte_regs l20_regs = {.phich = phich_regs, .pdcch = {pdcch_regs, pdcch_regs + 200, pdcch_regs + 700}, .cap = 800};
+/* REG entries 12 nprb * symbol + k0. The PDCCH lists of CFI 1, 2, 3 share one buffer (at most 189, 486, 783 at 100 PRB). */
+enum { regs1 = 200, regs2 = 500, regs3 = 800 };
+static uint16_t phich_regs[25][3];
+#if CONFIG_LTE_PHY_ANY_CELL
+struct lte_regs l20_regs = {.phich = phich_regs, .cap = regs3}; /* pdcch: lte20_cell_set() */
+#else
+static uint16_t pdcch_regs[regs1 + regs2 + regs3];
+struct lte_regs l20_regs = {.phich = phich_regs, .pdcch = {pdcch_regs, pdcch_regs + regs1, pdcch_regs + regs1 + regs2},
+			    .cap = regs3};
+#endif
+/* DCI 0/1A bits: 28 at 100 PRB, 27 at 75 (none of 36.212's ambiguous sizes). */
+#define dci_bits (15 + L20_RIV_BITS)
+
+#if CONFIG_LTE_PHY_ANY_CELL
+int lte20_cell_set(int pci, int ports, int phich_res, bool phich_ext, int nprb)
+{
+	if (nprb != 75 && nprb != 100) return -ENOTSUP;
+	const int ret = lte20_init(); /* the bin map follows the width */
+
+	if (ret != 0) return ret;
+	if (l20_regs.pdcch[0] == NULL) {
+		uint16_t *const r = l20_alloc((regs1 + regs2 + regs3) * sizeof(*r));
+
+		if (r == NULL) return -ENOMEM;
+		l20_regs.pdcch[0] = r, l20_regs.pdcch[1] = r + regs1, l20_regs.pdcch[2] = r + regs1 + regs2;
+	}
+	l20_regs.ports = (uint8_t)ports;
+	if (lte_regs_make(pci, nprb, phich_res, phich_ext, &l20_regs) != 0) return -EINVAL;
+	l20_nprb = nprb;
+	l20_bins();
+	lte20_carrier.pci = (uint16_t)pci;
+	return 0;
+}
+#endif
 
 /* REs of a REG */
 
-/* The 4 data REs of the REG at table entry reg (symbol * 1200 + k0); symbol 0 skips its two CRS REs. */
+/* The 4 data REs of the REG at table entry reg (symbol * 1200 + k0); symbol 0 (and 1 with 4 ports) skips its two
+ * CRS REs. */
 static inline int reg_res(unsigned reg, int k[4])
 {
 	const int symbol = (int)(reg / L20_NSC), k0 = (int)(reg % L20_NSC);
 
-	if (symbol == 0) {
+	if (symbol == 0 || (L20_FOUR && symbol == 1)) {
 		int n = 0;
 
 		for (int j = 0; j < 6; j++) {
@@ -60,8 +91,15 @@ static void reg_soft(const struct l20_control_state *cs, unsigned reg, float sof
 
 	for (int p = 0; p < 2; p++) {
 		const int a = k[2 * p], b = k[2 * p + 1];
-		const cf h0 = l20_h(cs->h0, cs->first0, a) * rot, h1 = l20_h(cs->h1, cs->first1, a) * rot;
+		cf h0 = l20_h(cs->h0, cs->first0, a) * rot, h1 = l20_h(cs->h1, cs->first1, a) * rot;
 
+#if CONFIG_LTE_PHY_ANY_CELL
+		/* 4 ports, SFBC-FSTD (36.211 6.3.4.3): the first pair on ports 0/2, the second on 1/3. */
+		if (L20_FOUR) {
+			if (p == 0) h1 = l20_h(cs->h2, cs->first2, a) * rot;
+			else h0 = h1, h1 = l20_h(cs->h3, cs->first3, a) * rot;
+		}
+#endif
 		l20_sfbc(l20_at(buf, a), l20_at(buf, b), h0, h1, h0, h1, soft + 4 * p);
 	}
 }
@@ -326,17 +364,17 @@ static bool common_rnti(uint16_t rnti)
 extern int srsran_ra_tbs_from_idx(uint32_t tbs_idx, uint32_t n_prb);
 extern int srsran_ra_tbs_idx_from_mcs(uint32_t mcs, bool use_tbs_index_alt, bool is_ul);
 
-/* Localized type 2 RIV at 100 PRB. */
+/* Localized type 2 RIV at the cell's width. */
 static void prb_set(struct lte20_dl_grant *g, unsigned prb)
 {
-	if (prb < LTE20_NPRB) g->prb[prb / 32U] |= 1U << (prb % 32U);
+	if (prb < (unsigned)L20_NPRB) g->prb[prb / 32U] |= 1U << (prb % 32U);
 }
 
 static bool prb_done(struct lte20_dl_grant *g)
 {
 	unsigned n = 0;
 
-	for (unsigned p = LTE20_NPRB; p-- > 0;) {
+	for (unsigned p = (unsigned)L20_NPRB; p-- > 0;) {
 		if (g->prb[p / 32U] & (1U << (p % 32U))) {
 			g->rb_start = (uint8_t)p;
 			n++;
@@ -364,32 +402,33 @@ static bool mcs_tbs(struct lte20_dl_grant *g)
 /* 36.212 5.3.3.1.3: a PDCCH order (format 1A, localized, RIV all ones): preamble index 6, PRACH mask index 4. */
 static bool parse_order(const uint8_t *b, struct lte20_control *out)
 {
-	if (b[0] != 1U || b[1] != 0U || field(b + 2, 13) != 0x1fffU) return false;
+	if (b[0] != 1U || b[1] != 0U || field(b + 2, L20_RIV_BITS) != (1U << L20_RIV_BITS) - 1U) return false;
 	out->order = true;
 	return true;
 }
 
-/* 36.212 5.3.3.1.3 at 100 PRB, FDD. */
+/* 36.212 5.3.3.1.3 at the cell's width (75 or 100 PRB), FDD. */
 static bool parse_1a(const uint8_t *b, uint16_t rnti, int cce, int level, struct lte20_dl_grant *g)
 {
 	uint32_t start, len;
+	const int r = L20_RIV_BITS;
 
 	if (b[0] != 1U || b[1] != 0U) {
 		return false; /* format 0, or distributed */
 	}
 	memset(g, 0, sizeof(*g));
-	if (riv_to_rb(field(b + 2, 13), LTE20_NPRB, &start, &len)) return false;
+	if (riv_to_rb(field(b + 2, r), (uint32_t)L20_NPRB, &start, &len)) return false;
 	for (unsigned p = start; p < start + len; p++) prb_set(g, p);
 	(void)prb_done(g);
 	g->format = 1;
 	g->rnti = rnti;
 	g->cce = (uint8_t)cce;
 	g->aggregation = (uint8_t)level;
-	g->mcs = (uint8_t)field(b + 15, 5);
-	g->harq = (uint8_t)field(b + 20, 3);
-	g->ndi = b[23];
-	g->rv = (uint8_t)field(b + 24, 2);
-	g->tpc = (uint8_t)field(b + 26, 2);
+	g->mcs = (uint8_t)field(b + 2 + r, 5);
+	g->harq = (uint8_t)field(b + 7 + r, 3);
+	g->ndi = b[10 + r];
+	g->rv = (uint8_t)field(b + 11 + r, 2);
+	g->tpc = (uint8_t)field(b + 13 + r, 2);
 	if (common_rnti(rnti)) {
 		/* QPSK; TBS column 2 or 3 by the TPC field's last bit; I_TBS is the MCS. */
 		const int tbs = g->mcs <= 26U ? srsran_ra_tbs_from_idx(g->mcs, (g->tpc & 1U) ? 3 : 2) : -1;
@@ -508,7 +547,7 @@ int lte20_control(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 	for (int l = 0; l < 3; l++) cs->rot[l] = cexpf(-I * l20_cfo_turn(l));
 	/* Symbol 0's FFT on the other core while this one resamples symbol 1, then symbol 1's FFT during CRS/PCFICH. */
 	const bool both = (req->want & (LTE20_WANT_DL | LTE20_WANT_UL)) != 0U;
-	bool have1 = false;
+	bool have1 = false, joined1 = false; /* symbol 1 resampled; its FFT already waited for */
 
 	if (!l20_resample(span, start, 0, cs->shift, l20.fft[0])) return -ENODATA;
 	l20_fft_start(l20.fft[0]);
@@ -534,11 +573,24 @@ int lte20_control(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 	}
 	l20_crs_smooth(cs->h0);
 	l20_crs_smooth(cs->h1);
+#if CONFIG_LTE_PHY_ANY_CELL
+	if (L20_FOUR) { /* ports 2 and 3 from symbol 1, before the PCFICH that also uses them */
+		if (!have1) return -ENODATA;
+		l20_fft_wait();
+		l20_crs(l20.fft[1], 2U * sf, 1, 2, cs->h2, &cs->first2);
+		l20_crs(l20.fft[1], 2U * sf, 1, 3, cs->h3, &cs->first3);
+		for (int m = 0; m < L20_NCRS; m++) cs->h2[m] *= cs->rot[1], cs->h3[m] *= cs->rot[1];
+		l20_crs_smooth(cs->h2);
+		l20_crs_smooth(cs->h3);
+		joined1 = true;
+		have1 = true;
+	}
+#endif
 
 	const int cfi = pcfich(cs, sf, &out->pcfich_quality);
 
 	if (cfi == 0 || out->pcfich_quality < 0.3f) {
-		if (have1) l20_fft_wait();
+		if (have1 && !joined1) l20_fft_wait();
 		return -EIO;
 	}
 	out->cfi = (uint8_t)cfi;
@@ -552,7 +604,7 @@ int lte20_control(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 	const bool have2 = cfi == 3 && l20_resample(span, start, 2, cs->shift, l20.fft[2]);
 
 	cs->erased2 = cfi == 3 && !have2;
-	if (have1) l20_fft_wait();
+	if (have1 && !joined1) l20_fft_wait();
 	if (cfi >= 2 && !have1) return -ENODATA;
 	if (have2) l20_fft_start(l20.fft[2]);
 
