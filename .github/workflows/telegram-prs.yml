@@ -1,46 +1,33 @@
 # Sends a Telegram message to the maintainer for each new PR (telegram.yml does issues, comments and reviews).
-# On a timer, because GitHub blocks pull_request_target on public repos by default, and a fork's pull_request run gets
-# no secrets. Each run covers the time since the last successful one, so a late or failed run misses nothing.
-# Never checks out code, and PR titles and texts only go through jq, never into the shell.
+# pull_request_target, because a fork's pull_request run gets no secrets. GitHub blocks that event on public repos by
+# default: Settings > Actions > Policies must allow it for this file. It holds secrets, so it must never check out or
+# run anything from the PR, and PR text only goes through env vars into jq, never into the shell.
 name: telegram-prs
 on:
-  schedule:
-    # GitHub ties the timer to the last account that changed this line: it needs write access to the repo.
-    - cron: "4,19,34,49 * * * *"
-  workflow_dispatch:
-permissions:
-  actions: read
-  pull-requests: read
-concurrency: telegram-prs
+  pull_request_target:
+    types: [opened]
+permissions: {}
 jobs:
   notify:
-    if: github.repository == 'jonathanmuller/NoModem'
+    # Skip the maintainer's own PRs and bots.
+    if: github.event.sender.login != github.repository_owner && github.event.sender.type != 'Bot'
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 2
     steps:
       - name: Send
         env:
-          GH_TOKEN: ${{ github.token }}
           TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
-          REPO: ${{ github.repository }}
-          OWNER: ${{ github.repository_owner }}
-          RUN: ${{ github.run_id }}
+          WHO: ${{ github.event.sender.login }}
+          NUM: ${{ github.event.pull_request.number }}
+          TITLE: ${{ github.event.pull_request.title }}
+          BODY: ${{ github.event.pull_request.body }}
+          LINK: ${{ github.event.pull_request.html_url }}
         run: |
           set -euo pipefail
           if [ -z "$TOKEN" ] || [ -z "$CHAT" ]; then echo "Telegram secrets not set, skipping"; exit 0; fi
-          until=$(gh api "repos/$REPO/actions/runs/$RUN" --jq .created_at)
-          since=$(gh api "repos/$REPO/actions/workflows/telegram-prs.yml/runs?status=success&per_page=1" \
-            --jq '.workflow_runs[0].created_at // empty')
-          [ -n "$since" ] || since=$(date -u -d '1 hour ago' +%Y-%m-%dT%H:%M:%SZ)
-          echo "PRs opened from $since to $until"
-          gh api "repos/$REPO/pulls?state=all&sort=created&direction=desc&per_page=100" |
-            jq -c --arg c "$CHAT" --arg o "$OWNER" --arg s "$since" --arg u "$until" '
-              reverse[] | select(.created_at >= $s and .created_at < $u and .user.login != $o and .user.type != "Bot")
-              | [ "🔀 PR #\(.number) by \(.user.login)", .title,
-                  ((.body // "") | gsub("\r"; "") | if length > 400 then .[0:400] + "…" else . end), .html_url ]
-              | {chat_id: $c, text: (map(select(length > 0)) | join("\n\n")), disable_web_page_preview: true}' |
-            while IFS= read -r message; do
-              printf '%s' "$message" | curl -sS --fail-with-body -o /dev/null -H 'Content-Type: application/json' \
-                -d @- "https://api.telegram.org/bot$TOKEN/sendMessage"
-            done
+          jq -n --arg c "$CHAT" --arg h "🔀 PR #$NUM by $WHO" --arg t "$TITLE" --arg b "$BODY" --arg l "$LINK" '
+            [$h, $t, ($b | gsub("\r"; "") | if length > 400 then .[0:400] + "…" else . end), $l]
+            | {chat_id: $c, text: (map(select(length > 0)) | join("\n\n")), disable_web_page_preview: true}' |
+            curl -sS --fail-with-body -o /dev/null -H 'Content-Type: application/json' -d @- \
+              "https://api.telegram.org/bot$TOKEN/sendMessage"
