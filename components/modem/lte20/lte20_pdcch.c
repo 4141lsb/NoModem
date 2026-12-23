@@ -13,20 +13,19 @@
 #include "esp_sdr/dl_decode.h"
 #include "lte_phy_internal.h"
 #include "lte20_priv.h"
-#include <l20_tables.h> /* the cell's tables: here, or CONFIG_LTE_CELL_DIR's */
-
-_Static_assert(L20_TAB_PCI == LTE20_PCI && L20_TAB_NPRB == LTE20_NPRB, "tables of another cell");
 
 enum {
-	dci_bits = L20_DCI_0_1A_BITS,     /* 28 */
-	dci2_bits = L20_DCI_2_BITS,       /* 51 */
+	dci_bits = 28,                    /* formats 0/1A at 100 PRB, FDD */
+	dci2_bits = 51,                   /* format 2, two ports */
 	dci_max = dci2_bits + 16,
 	coded_max = 3 * dci_max,          /* 201 */
 	cce_bits = 72,
-	max_cce = 84,
+	max_cce = L20_PDCCH_BITS / cce_bits,
 };
 
-static const uint16_t *const pdcch_regs[3] = {l20_pdcch_regs_cfi1, l20_pdcch_regs_cfi2, l20_pdcch_regs_cfi3};
+/* REG entries 1200 * symbol + k0. The PDCCH lists of CFI 1, 2, 3 share one buffer (at most 189, 486, 783 at 100 PRB). */
+static uint16_t phich_regs[25][3], pdcch_regs[200 + 500 + 800];
+struct lte_regs l20_regs = {.phich = phich_regs, .pdcch = {pdcch_regs, pdcch_regs + 200, pdcch_regs + 700}, .cap = 800};
 
 /* REs of a REG */
 
@@ -77,7 +76,7 @@ static int pcfich(const struct l20_control_state *cs, unsigned sf, float *qualit
 	srsran_sequence_state_t state;
 	int cfi = 0;
 
-	for (int r = 0; r < 4; r++) reg_soft(cs, l20_pcfich_regs[r], soft + 8 * r);
+	for (int r = 0; r < 4; r++) reg_soft(cs, l20_regs.pcfich[r], soft + 8 * r);
 	srsran_sequence_state_init(&state, ((sf + 1U) * (2U * LTE20_PCI + 1U) << 9) + LTE20_PCI);
 	srsran_sequence_state_gen_f(&state, 1.0f, scramble, 32);
 	for (int i = 0; i < 32; i++) {
@@ -99,16 +98,16 @@ static int pcfich(const struct l20_control_state *cs, unsigned sf, float *qualit
 
 /* PHICH */
 
-static int phich(const struct l20_control_state *cs, unsigned sf, unsigned prb, unsigned dmrs, float *corr)
+static int phich(const struct l20_control_state *cs, unsigned sf, unsigned prb, unsigned dmrs)
 {
 	/* 36.211 6.9: group and sequence from the PUSCH's lowest PRB and DMRS shift (FDD). */
-	const unsigned group = (prb + dmrs) % L20_PHICH_GROUPS;
-	const unsigned seq = (prb / L20_PHICH_GROUPS + dmrs) % 8U;
+	const unsigned groups = l20_regs.phich_groups, group = (prb + dmrs) % groups;
+	const unsigned seq = (prb / groups + dmrs) % 8U;
 	static const int8_t walsh[4][4] = {{1, 1, 1, 1}, {1, -1, 1, -1}, {1, 1, -1, -1}, {1, -1, -1, 1}};
-	float soft[24], scramble[12], sum = 0, total = 0;
+	float soft[24], scramble[12], sum = 0;
 	srsran_sequence_state_t state;
 
-	for (int r = 0; r < 3; r++) reg_soft(cs, l20_phich_regs[group][r], soft + 8 * r);
+	for (int r = 0; r < 3; r++) reg_soft(cs, l20_regs.phich[group][r], soft + 8 * r);
 	srsran_sequence_state_init(&state, ((sf + 1U) * (2U * LTE20_PCI + 1U) << 9) + LTE20_PCI);
 	srsran_sequence_state_gen_f(&state, 1.0f, scramble, 12);
 	/* Symbol i = z * w[i % 4] * (1 - 2 c[i]); z = (1 + j) (ACK: -(1 + j)); sequences 4..7 carry j w. */
@@ -116,12 +115,8 @@ static int phich(const struct l20_control_state *cs, unsigned sf, unsigned prb, 
 		const float re = soft[2 * i], im = soft[2 * i + 1];
 		const float w = (float)walsh[seq % 4U][i % 4] * scramble[i];
 		/* The projection on (1 + j) w, or on j (1 + j) w = (-1 + j) w. */
-		const float v = seq < 4U ? re + im : im - re;
-
-		sum += v * w;
-		total += fabsf(re) + fabsf(im);
+		sum += (seq < 4U ? re + im : im - re) * w;
 	}
-	*corr = total > 0.0f ? sum / total : 0.0f;
 	/* HI 1 (ACK) is sent as bits 111: BPSK -1. */
 	return sum < 0.0f ? 1 : 0;
 }
@@ -549,7 +544,7 @@ int lte20_control(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 	out->cfi = (uint8_t)cfi;
 	cs->valid = true;
 	if (req->want & LTE20_WANT_PHICH) {
-		out->phich = (int8_t)phich(cs, sf, req->phich_prb, req->phich_dmrs, &out->phich_corr);
+		out->phich = (int8_t)phich(cs, sf, req->phich_prb, req->phich_dmrs);
 	}
 	if (!both) return 0;
 	/* CFI 3 in a two-symbol capture: symbol 2's REGs are erasures (most candidates of 2+ CCEs survive).
@@ -563,11 +558,11 @@ int lte20_control(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 
 	/* The search; soft bits (6 KB) and scrambling sequence in lte20_init's memory. */
 	struct search search, *s = &search;
-	const int ncce = l20_pdcch_nregs[cfi - 1] / 9;
+	const int ncce = l20_regs.nregs[cfi - 1] / 9;
 
 	memset(s, 0, sizeof(*s));
 	s->cs = cs;
-	s->regs = pdcch_regs[cfi - 1];
+	s->regs = l20_regs.pdcch[cfi - 1];
 	s->ncce = ncce;
 	s->soft = (int8_t (*)[cce_bits])l20.soft;
 	s->scramble = l20.scramble;

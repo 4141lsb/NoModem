@@ -18,8 +18,8 @@ typedef float complex cf;
 #define L20_VSHIFT (LTE20_PCI % 6)
 #define L20_BUFS 3
 
-/* The subframe start nearest to nominal within +-radius, by the CPs of the first two symbols; *cfo_hz (may be
- * NULL): their fractional CFO. Returns nominal when no CP peak was found (*locked false). */
+/* The subframe start nearest to nominal within +-radius, by the CPs of symbols 0 and 4 (1 and 2 in a control
+ * capture); *cfo_hz (may be NULL): their fractional CFO. Returns nominal when no CP peak was found (*locked false). */
 int lte20_refine(const struct esp_sdr_rx_span *span, int nominal, int radius, bool *locked,
 		 float *cfo_hz);
 /* The same by the cyclic prefixes of symbols 0 and 1, for a capture of two symbols (LTE20_CTRL2_SAMPLES). */
@@ -43,8 +43,10 @@ struct l20_mem {
 	const int32_t *rs_step;
 };
 #define L20_TRACE_BYTES (116 * 64)
-#define L20_PDCCH_BITS (84 * 72)
+#define L20_PDCCH_BITS (87 * 72) /* 87 CCEs: CFI 3 at Ng 1/6 */
 extern struct l20_mem l20;
+/* The cell's REG tables (lte_regs_make), made by lte20_rx_sync() from the PCI and the MIB. */
+extern struct lte_regs l20_regs;
 
 /* Input samples per subframe offset: symbol l's useful part starts at this 30.72 MS/s sample. */
 static inline int l20_symbol_offset(int l)

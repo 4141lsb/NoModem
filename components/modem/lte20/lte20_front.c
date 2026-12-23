@@ -295,8 +295,9 @@ static inline void cp_add(struct cp_sum *s, const struct esp_sdr_rx_span *span, 
 }
 
 enum { refine_syms = 2 };
-/* CPs of symbols 1 and 2 (187.5 samples each), 2854.17 samples apart. */
-static const int refine_cp12[refine_syms] = {2875, 5729};
+/* CPs of symbols 1 and 2 (187.5 samples each), 2854.17 samples apart; of symbols 0 (from 10 in its 208) and 4: both
+ * carry CRS, so an idle subframe locks too. */
+static const int refine_cp12[refine_syms] = {2875, 5729}, refine_cp04[refine_syms] = {10, 11438};
 /* Symbols 0 (CP 208) and 1: all a two-symbol capture holds. */
 static const int refine_cp01[refine_syms] = {10, 2875};
 
@@ -306,7 +307,9 @@ static int refine(const struct esp_sdr_rx_span *span, int nominal, int radius, b
 int lte20_refine(const struct esp_sdr_rx_span *span, int nominal, int radius, bool *locked,
 		 float *cfo_hz)
 {
-	return refine(span, nominal, radius, locked, cfo_hz, refine_cp12);
+	const bool long_capture = (uint32_t)(nominal + radius + refine_cp04[1] + 187 + 2667) <= span->count;
+
+	return refine(span, nominal, radius, locked, cfo_hz, long_capture ? refine_cp04 : refine_cp12);
 }
 
 int lte20_refine_short(const struct esp_sdr_rx_span *span, int nominal, int radius, bool *locked,

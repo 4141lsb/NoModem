@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* lte20: the 20 MHz cell (100 PRB, two ports, normal CP, Ng=1), captured at 40 MS/s (6 cycles a
+/* lte20: the 20 MHz cell (100 PRB, two ports, normal CP, normal PHICH duration), captured at 40 MS/s (6 cycles a
  * sample). `start` is where the subframe's first CP begins, in capture samples. */
 #ifndef LTE20_H_
 #define LTE20_H_
@@ -9,33 +9,39 @@
 #include <stdint.h>
 
 #include <esp_sdr/esp_sdr.h>
-
-#include "sdkconfig.h"
+#include <esp_sdr/dl_decode.h>
+#include <esp_sdr/msg3_real.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* The 20 MHz cell (menuconfig "LTE 20 MHz cell"), the values the code cannot read from the cell before it
- * needs them (its SIB2). */
+/* The 20 MHz cell, all read at run time: the downlink from the command, the PCI from its PSS/SSS, the uplink from
+ * SIB1's band (lte20_ul_mhz), the rest from SIB2 (lte20_sib2). */
+struct lte20_carrier {
+	uint16_t dl_mhz, ul_mhz, pci;
+};
+extern struct lte20_carrier lte20_carrier;
+extern struct esp_sdr_sib2_rach lte20_sib2;
+#define LTE20_DL_MHZ (lte20_carrier.dl_mhz)
+#define LTE20_UL_MHZ (lte20_carrier.ul_mhz)
+#define LTE20_PCI (lte20_carrier.pci)
+#define LTE20_PRACH_RB (lte20_sib2.prach_rb)
+#define LTE20_NRB_CQI (lte20_sib2.pucch_cqi_prbs)
+#define LTE20_DELTA_SHIFT (lte20_sib2.pucch_delta_shift)
+/* PRACH: the LO sits 7 MHz under the carrier (0.2 MHz from a preamble at RB 7). */
+#define LTE20_PRACH_LO_MHZ (LTE20_UL_MHZ - 7)
 enum {
-	LTE20_DL_MHZ = CONFIG_LTE20_CELL_DL_MHZ,
-	LTE20_UL_MHZ = CONFIG_LTE20_CELL_UL_MHZ,
-	LTE20_PCI = CONFIG_LTE20_CELL_PCI,
 	LTE20_NPRB = 100,
-	/* SIB2 values (the PRACH waveform in flash, prach20.bin, is made for the cell's root and zone, config 3). */
-	LTE20_PRACH_RB = CONFIG_LTE20_CELL_PRACH_RB,
-	LTE20_NRB_CQI = CONFIG_LTE20_CELL_NRB_CQI,
-	LTE20_N1_PUCCH_AN = CONFIG_LTE20_CELL_N1_PUCCH_AN,
-	LTE20_DELTA_SHIFT = CONFIG_LTE20_CELL_DELTA_SHIFT,
 	/* The uplink is rendered on the 50 PRB grid (FFT 1024) and moved: 100-grid PRB = 50-grid PRB + 25 + shift. */
 	LTE20_RENDER_PRB = 50,
 	LTE20_RENDER_OFFSET = (LTE20_NPRB - LTE20_RENDER_PRB) / 2,
-	/* PRACH: the LO sits 7 MHz under the carrier (0.2 MHz from a preamble at RB 7). The waveform is made for
-	 * 50 PRB / RB 7 (2.7 MHz under the carrier): on 100 PRB that place is RB 7 + 25. */
-	LTE20_PRACH_LO_MHZ = LTE20_UL_MHZ - 7,
+	/* The preamble is made for 50 PRB / RB 7 (2.7 MHz under the carrier): on 100 PRB that place is RB 7 + 25. */
 	LTE20_PRACH_FIXTURE_RB = 7 + LTE20_RENDER_OFFSET,
 };
+/* The uplink MHz of a downlink in an FDD band (36.101 table 5.5-1), 0: band not known here or out of the radio's
+ * reach. */
+unsigned lte20_ul_mhz(unsigned band, unsigned dl_mhz);
 
 #define LTE20_RATE ESP_SDR_RATE_40MSPS
 #define LTE20_RATE_HZ 40000000U
@@ -86,7 +92,6 @@ struct lte20_control {
 	bool order;           /* a PDCCH order (DCI 1A, RIV all ones) for rnti: random access; not a block (dl_found
 			       * false) */
 	float pcfich_quality; /* 0..1 */
-	float phich_corr;
 	float snr_db;         /* CRS SNR of symbol 0 */
 	struct lte20_dl_grant dl;
 	struct lte20_ul_grant ul;
@@ -127,8 +132,8 @@ struct lte20_cell {
 
 /* LO to the downlink and the analog low-pass of the 40 MS/s captures. */
 int lte20_rx_tune(void);
-/* PSS/SSS + MIB (carrier centre, 16 MS/s, 10 MHz code): frame timing and SFN. 0, -ENOMSG, -ENOTSUP (MIB not
- * 100 PRB / 2 ports / Ng=1). */
+/* Sync on lte20_carrier.pci (carrier centre, 16 MS/s, 10 MHz code): frame timing, SFN, and from the MIB the REG
+ * tables. 0, -ENOMSG, -ENOTSUP (MIB not 100 PRB / 2 ports / normal PHICH duration). */
 int lte20_rx_sync(struct lte20_cell *cell);
 /* The cycle count at which subframe sf_abs starts at the antenna (the send side's time base). */
 uint64_t lte20_rx_cycle(const struct lte20_cell *cell, uint32_t sf_abs);
@@ -170,10 +175,10 @@ float lte20_ul_cfo_hz(float dl_cfo_hz, int32_t dl_rest_hz, int32_t tx_rest_hz);
 /* ---- PRACH ---------------------------------------------------------------------------------- */
 
 /* Send the preamble (RAPID 10: the one in flash) so that its first sample leaves at target_cycle (calling CPU's
- * cycle counter): TX session on the PRACH LO, stage with the frequency shift for prach_rb, fire, back to receive
+ * cycle counter): TX session on the PRACH LO, stage with the frequency shift for the cell's PRACH RB, fire, back to receive
  * on the downlink. gaps: the two bank seams in cycles (may be NULL). 0, -ENOENT (another RAPID) or the radio's
  * error. */
-int lte20_prach_send(unsigned rapid, unsigned prach_rb, float cfo_hz, uint32_t target_cycle);
+int lte20_prach_send(const struct lte_prach_fixture *preamble, float cfo_hz, uint32_t target_cycle);
 
 /* ---- PUSCH and PUCCH on 100 PRB ---------------------------------------------------------------
  * The renderer works on the 50 PRB grid (FFT 1024). A frame is rendered near the centre of that grid and then
@@ -185,14 +190,10 @@ int lte20_prach_send(unsigned rapid, unsigned prach_rb, float cfo_hz, uint32_t t
 int lte20_pusch_map(unsigned rb_start, unsigned rb_count, unsigned *render_rb, int *shift_rb);
 
 /* PUCCH format 1/1a of the cell (nRB-CQI, deltaShift, nCS of the profile). A resource n1 is n1PUCCH-AN + the
- * first CCE of the downlink DCI, or the SR resource. */
-/* The PRB of each slot on the 100 PRB grid. */
-int lte20_pucch_prb(unsigned resource, unsigned prb[2]);
-/* Render the 1 ms frame into the three DAC banks at its place: counts for esp_sdr_tx_fire_frame(). The same bit
- * (ack true: format 1a ACK; false: NACK, which is also the format 1 SR) on up to 4 resources; those outside the
- * PRB pair of resources[0] are left out. Takes the render (4.7 ms) plus the rotation of both slots (0.7 ms). */
-int lte20_pucch_stage(const uint16_t *resources, unsigned count, unsigned subframe, bool ack, float cfo_hz,
-		      size_t counts[3]);
+ * first CCE of the downlink DCI, or the SR resource. Render the 1 ms frame into the three DAC banks at its place:
+ * counts for esp_sdr_tx_fire_frame(). ack true: format 1a ACK; false: NACK, which is also the format 1 SR. Takes the
+ * render (4.7 ms) plus the rotation of both slots (0.7 ms). */
+int lte20_pucch_stage(uint16_t resource, unsigned subframe, bool ack, float cfo_hz, size_t counts[3]);
 
 #ifdef __cplusplus
 }

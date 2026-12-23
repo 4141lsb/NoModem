@@ -13,8 +13,24 @@ enum {
 	/* m = 48: slot 0 on PRB 24, slot 1 on PRB 25 of the 50 PRB grid, next to the carrier (weakest interpolation
 	 * image). */
 	pucch_render_m = 48,
-	pucch_per_prb = 36 / LTE20_DELTA_SHIFT, /* resources per PRB: 12 shifts x 3 covers (nCS-AN 0) */
 };
+#define pucch_per_prb (36U / LTE20_DELTA_SHIFT) /* resources per PRB: 12 shifts x 3 covers (nCS-AN 0) */
+
+struct esp_sdr_sib2_rach lte20_sib2; /* read from the cell before any send */
+struct lte20_carrier lte20_carrier;
+
+unsigned lte20_ul_mhz(unsigned band, unsigned dl_mhz)
+{
+	/* Downlink minus uplink (MHz) of the FDD bands with a downlink the S3 tunes (1840-2780 MHz). */
+	static const uint16_t gap[][2] = {{1, 190}, {2, 80}, {3, 95}, {4, 400}, {7, 120}, {9, 95}, {10, 400},
+					  {23, 180}, {25, 80}, {30, 45}, {65, 190}, {66, 400}};
+
+	for (unsigned i = 0; i < sizeof(gap) / sizeof(gap[0]); i++) {
+		/* The PRACH LO is 7 MHz lower, and the PLL reaches down to 1840 MHz. */
+		if (gap[i][0] == band) return dl_mhz >= gap[i][1] + 1847U ? dl_mhz - gap[i][1] : 0;
+	}
+	return 0;
+}
 
 int lte20_pusch_map(unsigned rb_start, unsigned rb_count, unsigned *render_rb, int *shift_rb)
 {
@@ -45,24 +61,17 @@ static struct esp_sdr_pucch1a_config pucch_config(unsigned resource, unsigned su
 	};
 }
 
-int lte20_pucch_prb(unsigned resource, unsigned prb[2])
-{
-	const struct esp_sdr_pucch1a_config cell = pucch_config(resource, 0, false);
-
-	return esp_sdr_pucch1a_prb(&cell, prb);
-}
-
-int lte20_pucch_stage(const uint16_t *resources, unsigned count, unsigned subframe, bool ack, float cfo_hz,
-		      size_t counts[3])
+int lte20_pucch_stage(uint16_t resource, unsigned subframe, bool ack, float cfo_hz, size_t counts[3])
 {
 	unsigned prb[2], rendered[2];
 
-	if (count == 0U || resources[0] / pucch_per_prb > pucch_render_m) return -EINVAL;
-	const struct esp_sdr_pucch1a_config render = pucch_config(resources[0], subframe, true);
-	int ret = lte20_pucch_prb(resources[0], prb);
+	if (resource / pucch_per_prb > pucch_render_m) return -EINVAL;
+	const struct esp_sdr_pucch1a_config cell = pucch_config(resource, 0, false),
+					    render = pucch_config(resource, subframe, true);
+	int ret = esp_sdr_pucch1a_prb(&cell, prb);
 
 	if (ret == 0) ret = esp_sdr_pucch1a_prb(&render, rendered);
-	if (ret == 0) ret = esp_sdr_pucch1a_stage_sum(&render, resources, count, ack, cfo_hz, counts);
+	if (ret == 0) ret = esp_sdr_pucch1a_stage_sum(&render, &resource, 1, ack, cfo_hz, counts);
 	if (ret == 0) {
 		ret = msg3_real_bank_shift_slots((int)prb[0] - LTE20_RENDER_OFFSET - (int)rendered[0],
 						 (int)prb[1] - LTE20_RENDER_OFFSET - (int)rendered[1]);
@@ -71,19 +80,9 @@ int lte20_pucch_stage(const uint16_t *resources, unsigned count, unsigned subfra
 }
 
 /* ---- The PRACH of the 20 MHz cell (its root and zone, format 0) and the uplink frequency rule.
- * The preamble is made like the 10 MHz ones (scripts/cell_tables.c prach: srsRAN's chain at RB 7 of
- * 50 PRB) and sent the same way (lte_ue_access.c rach_send_preamble): three DAC banks, 14 samples
- * left out at each seam, the LO near the preamble. */
-
-/* The preamble's DAC words (prach20.bin: 16380 + 16380 + 3365 words). */
-extern const uint32_t prach20_words[] asm("_binary_prach20_bin_start");
-static const size_t prach20_real_chunk_len[3] = {16380, 16380, 3365};
-static const uint32_t *const prach20_real_chunk_w[3] = {prach20_words, prach20_words + 16380, prach20_words + 32760};
-
-/* The one preamble in flash (RAPID 10). */
-static const struct lte_prach_fixture preamble = {
-	.chunks = prach20_real_chunk_w, .lengths = prach20_real_chunk_len, .rapid = 10,
-};
+ * The preamble is made on the chip like the 10 MHz ones (phy10_prach.c, at RB 7 of 50 PRB) and sent the same
+ * way (lte_ue_access.c rach_send_preamble): three DAC banks, 14 samples left out at each seam, the LO near the
+ * preamble. */
 
 static int tune(uint32_t mhz, int32_t *rest)
 {
@@ -108,19 +107,18 @@ float lte20_ul_cfo_hz(float dl_cfo_hz, int32_t dl_rest_hz, int32_t tx_rest_hz)
 	return (dl_cfo_hz + (float)dl_rest_hz) * ((float)LTE20_UL_MHZ / (float)LTE20_DL_MHZ) - (float)tx_rest_hz;
 }
 
-int lte20_prach_send(unsigned rapid, unsigned prach_rb, float cfo_hz, uint32_t target_cycle)
+int lte20_prach_send(const struct lte_prach_fixture *preamble, float cfo_hz, uint32_t target_cycle)
 {
 	/* The hole the driver's seams leave at each bank seam, in samples: left out of the waveform. */
 	static const size_t bank_gap_samples[2] = {14, 14};
 	size_t counts[3];
 
-	if (rapid != preamble.rapid) return -ENOENT;
-	float shift_hz = cfo_hz + ((float)prach_rb - LTE20_PRACH_FIXTURE_RB) * lte_rb_hz +
+	float shift_hz = cfo_hz + ((float)LTE20_PRACH_RB - LTE20_PRACH_FIXTURE_RB) * lte_rb_hz +
 			 (LTE20_UL_MHZ - LTE20_PRACH_LO_MHZ) * 1e6f;
 	int ret = esp_sdr_tx_loop_begin_on(ESP_SDR_RATE_40MSPS, LTE20_PRACH_LO_MHZ);
 
 	if (ret != 0) return ret;
-	ret = lte_stage_waveform(preamble.chunks, preamble.lengths, shift_hz, bank_gap_samples, counts);
+	ret = lte_stage_waveform(preamble->chunks, preamble->lengths, shift_hz, bank_gap_samples, counts);
 	if (ret == 0) ret = esp_sdr_tx_fire_frame(counts, target_cycle);
 	/* Back to the downlink with a short settle: the RAR window opens 3 ms after the preamble. */
 	uint32_t settle = esp_sdr_retune_settle_us();

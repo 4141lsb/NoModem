@@ -83,7 +83,9 @@ int lte20_rx_sync(struct lte20_cell *cell)
 		const int start = esp_sdr_dl_refine_cp(burst.words, (int)burst.count, nominal);
 
 		if (esp_sdr_mib_decode(burst.words, (int)burst.count, start, &mib) != 1) continue;
-		if (mib.nprb != LTE20_NPRB || mib.ports != 2 || mib.phich_ext || mib.phich_res != 2) {
+		/* Extended PHICH duration: lte20_control() reads the PHICH from symbol 0 only. */
+		if (mib.nprb != LTE20_NPRB || mib.ports != 2 || mib.phich_ext ||
+		    lte_regs_make(LTE20_PCI, LTE20_NPRB, mib.phich_res, false, &l20_regs) != 0) {
 			ret = -ENOTSUP;
 			goto out;
 		}
@@ -122,9 +124,14 @@ int lte20_rx_capture_n(struct lte20_cell *cell, uint32_t sf_abs, unsigned sample
 	/* The short kind uses the control capture's offset (same engine), never searched wide. */
 	int16_t *cal = &cell->cal[kind == 2U ? 0U : kind];
 	const bool tracked = cell->cal_known[kind == 2U ? 0U : kind];
-	const bool wide = !tracked;
+	/* The control offset is learned near the subframe one when that is known (both engines run from IRAM: within
+	 * +-15 samples): a full-length capture searched +-100 on symbols 0 and 4, CRS in every subframe. The wide search
+	 * fits symbols 1 and 2 only, empty in an idle subframe: false locks 175-1673 samples off. */
+	const bool seeded = !tracked && kind == 0U && cell->cal_known[1];
+	const bool wide = !tracked && !seeded;
 
 	if (kind == 2U && !tracked) return -EAGAIN;
+	if (seeded) *cal = cell->cal[1];
 	const int lead = (int)LTE20_LEAD_SAMPLES + (wide ? acq : 0);
 	const uint64_t at = expected - (uint64_t)(lead - *cal) * LTE20_CYCLES_PER_SAMPLE;
 	/* A subframe capture first fills a bank with sentinels (~0.3 ms). */
@@ -142,7 +149,7 @@ int lte20_rx_capture_n(struct lte20_cell *cell, uint32_t sf_abs, unsigned sample
 	} else {
 		struct esp_sdr_rx_burst burst;
 
-		ret = esp_sdr_rx_capture_at(LTE20_RATE, wide ? ESP_SDR_SAMPLES_MAX : samples,
+		ret = esp_sdr_rx_capture_at(LTE20_RATE, tracked ? samples : ESP_SDR_SAMPLES_MAX,
 					    &burst, at, 6000, &t0);
 		if (ret == 0) {
 			memset(span, 0, sizeof(*span));
@@ -176,6 +183,14 @@ int lte20_rx_capture_n(struct lte20_cell *cell, uint32_t sf_abs, unsigned sample
 	if (!locked) return tracked ? 0 : -ENOLCK;
 	const int err = coarse ? (refined - nominal) / 2 : refined - nominal;
 
+	/* Tracked, the clock is within a sample or two of the cell. Bigger steps are false locks (seen: subframe
+	 * captures +13..+60, control captures +-50..98 once the eNB idles; scattered), and steering on them left every
+	 * capture off; a real one repeats: taken when two control captures in a row agree. */
+	static int big;
+	const bool again = kind == 0U && abs(err - big) <= 3;
+
+	big = tracked && abs(err) > 12 && !again ? err : 0;
+	if (big != 0) return 0;
 	*start = refined;
 	if (!coarse) {
 		cell->cfo_hz = tracked || cell->cal_known[0] || cell->cal_known[1] ? cell->cfo_hz + 0.25f * (cfo - cell->cfo_hz) : cfo;
@@ -194,7 +209,7 @@ int lte20_rx_capture_n(struct lte20_cell *cell, uint32_t sf_abs, unsigned sample
 
 	if (n >= 500) {
 		cell->rate_q16 += (int32_t)(((err_cycles << 16) / n) / 2);
-		cell->rate_q16 = CLAMP(cell->rate_q16, -4 * 65536, 4 * 65536);
+		cell->rate_q16 = CLAMP(cell->rate_q16, -8 * 65536, 8 * 65536);
 	}
 	if (n > 0) {
 		cell->ref_cycle = (uint64_t)((int64_t)expected + err_cycles);
@@ -209,8 +224,8 @@ void lte20_rx_track(struct lte20_cell *cell, uint32_t sf_abs, const struct esp_s
 	const int refined = lte20_refine_short(span, start, 60, &locked, NULL);
 	const int64_t n = (int64_t)sf_abs - (int64_t)cell->ref_sf;
 
-	/* One symbol's prefix is a noisy measure: use half of it. */
-	if (locked && n > 0) {
+	/* One symbol's prefix is a noisy measure: use half of it, and none of a step a tracked clock cannot make. */
+	if (locked && n > 0 && abs(refined - start) <= 24) {
 		cell->ref_cycle = (uint64_t)((int64_t)lte20_rx_cycle(cell, sf_abs) +
 					     (int64_t)(refined - start) * LTE20_CYCLES_PER_SAMPLE / 2);
 		cell->ref_sf = sf_abs;
